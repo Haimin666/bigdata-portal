@@ -1,10 +1,11 @@
-export type DbConnectionType = 'mysql' | 'oracle' | 'doris'
+export type DbConnectionType = 'mysql' | 'oracle' | 'doris' | 'impala'
 
 export interface DbConnection {
   name: string
   label: string
   type: DbConnectionType
   host: string
+  hosts?: string[]
   port: number
   user: string
   database: string
@@ -23,6 +24,7 @@ export interface DbConnectionPayload {
   label: string
   type: DbConnectionType
   host: string
+  hosts?: string[]
   port: number
   user: string
   database: string
@@ -41,10 +43,19 @@ export interface DbConnectionList {
   revision: string
 }
 
+export interface DbConnectionHostTestResult {
+  host: string
+  port: number
+  ok: boolean
+  elapsedMs: number
+  error?: string
+}
+
 export interface DbConnectionTestResult {
   ok: boolean
   elapsedMs: number
   error?: string
+  results?: DbConnectionHostTestResult[]
 }
 
 interface ApiEnvelope<T> {
@@ -92,9 +103,13 @@ export async function updateDbConnection(name: string, payload: DbConnectionPayl
 }
 
 export async function deleteDbConnection(name: string, revision: string): Promise<void> {
-  await request<unknown>(`/datasources/${encodeURIComponent(name)}`, {
+  await request<unknown>('/datasources', {
     method: 'DELETE',
-    headers: revision ? { 'If-Match': revision } : undefined
+    headers: {
+      'Content-Type': 'application/json',
+      ...(revision ? { 'If-Match': revision } : {})
+    },
+    body: JSON.stringify({ name })
   })
 }
 

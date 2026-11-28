@@ -1752,8 +1752,9 @@ class DatasourceAdminRequest(BaseModel):
     name: Optional[str] = None
     label: Optional[str] = None
     type: str
-    host: str
-    port: int
+    host: Optional[str] = None
+    hosts: Optional[List[str]] = None
+    port: Optional[int] = None
     user: str
     password: Optional[str] = None
     database: Optional[str] = None
@@ -1773,19 +1774,21 @@ def _admin_revision(config: Dict[str, Any]) -> str:
 
 
 def _managed_source(ds: DataSource) -> bool:
-    return ds.type in ("mysql", "oracle")
+    return ds.type in ("mysql", "oracle", "impala")
 
 
 def _admin_datasource_dict(ds: DataSource) -> Dict[str, Any]:
     kind = "doris" if ds.source_type == "doris" else ds.type
+    hosts = [value.strip() for value in ds.host.split(",") if value.strip()] if ds.type == "impala" else None
     return {
         "name": ds.name,
         "label": ds.label,
         "type": kind,
-        "host": ds.host,
+        "host": hosts[0] if hosts else ds.host,
+        "hosts": hosts,
         "port": ds.port,
         "user": ds.user,
-        "database": ds.service if ds.type == "mysql" else None,
+        "database": ds.service if ds.type in ("mysql", "impala") else None,
         "serviceName": ds.service if ds.type == "oracle" else None,
         "owner": ds.owner if ds.type == "oracle" else None,
         "owners": ds.owners if ds.type == "oracle" else None,
@@ -1840,12 +1843,34 @@ def _validate_admin_fields(request: DatasourceAdminRequest, *, creating: bool, v
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name):
         raise HTTPException(status_code=400, detail="name must use letters, digits, dot, underscore, or hyphen")
     kind = str(request.type or "").strip().lower()
-    if kind not in ("mysql", "oracle", "doris"):
-        raise HTTPException(status_code=400, detail="type must be mysql, oracle, or doris")
-    host = str(request.host or "").strip()
-    if not host or len(host) > 255 or any(char.isspace() for char in host) or any(char in host for char in "/\\@?#"):
-        raise HTTPException(status_code=400, detail="host is invalid")
-    if not 1 <= int(request.port) <= 65535:
+    if kind not in ("mysql", "oracle", "doris", "impala"):
+        raise HTTPException(status_code=400, detail="type must be mysql, oracle, doris, or impala")
+
+    if kind == "impala":
+        raw_hosts = request.hosts if request.hosts is not None else re.split(r"[,\s]+", str(request.host or ""))
+        hosts: List[str] = []
+        for value in raw_hosts:
+            host_value = str(value).strip()
+            if not host_value:
+                continue
+            if len(host_value) > 255 or any(char.isspace() for char in host_value) or any(char in host_value for char in "/\\@?#,"):
+                raise HTTPException(status_code=400, detail="Impala host is invalid")
+            if host_value not in hosts:
+                hosts.append(host_value)
+        if not hosts:
+            raise HTTPException(status_code=400, detail="at least one Impala host is required")
+        if len(hosts) > 8:
+            raise HTTPException(status_code=400, detail="at most 8 Impala hosts are allowed")
+        host = hosts[0]
+    else:
+        host = str(request.host or "").strip()
+        if not host or len(host) > 255 or any(char.isspace() for char in host) or any(char in host for char in "/\\@?#,"):
+            raise HTTPException(status_code=400, detail="host is invalid")
+        hosts = []
+
+    default_ports = {"mysql": 3306, "oracle": 1521, "doris": 9030, "impala": 21050}
+    port = default_ports[kind] if request.port is None else int(request.port)
+    if not 1 <= port <= 65535:
         raise HTTPException(status_code=400, detail="port must be between 1 and 65535")
     username = str(request.user or "").strip()
     if not username:
@@ -1860,18 +1885,21 @@ def _validate_admin_fields(request: DatasourceAdminRequest, *, creating: bool, v
         "type": "mysql" if kind == "doris" else kind,
         "sourceType": kind,
         "host": host,
-        "port": int(request.port),
+        "port": port,
         "user": username,
         "readOnly": bool(request.readOnly),
     }
+    if kind == "impala":
+        result["hosts"] = hosts
     if password:
         result["password"] = password
-    if kind in ("mysql", "doris"):
+    if kind in ("mysql", "doris", "impala"):
         database = str(request.database or "").strip()
         if not database:
             raise HTTPException(status_code=400, detail="database is required")
         result["database"] = database
-        result["charset"] = str(request.charset or "utf8mb4").strip() or "utf8mb4"
+        if kind in ("mysql", "doris"):
+            result["charset"] = str(request.charset or "utf8mb4").strip() or "utf8mb4"
     else:
         service = str(request.serviceName or "").strip()
         if not service:
@@ -1931,7 +1959,7 @@ def _redact_admin_error(error: BaseException, password: str = "") -> str:
         text = text.replace(password, "<redacted>")
     text = " ".join(text.split()) or "connection failed"
     text = re.sub(r"(?i)(password|passwd|pwd)(\s*[:=]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s,;]+)", r"\1\2<redacted>", text)
-    text = re.sub(r"(?i)\b(mysql|oracle)://[^\s/@]+:[^\s/@]+@", r"\1://<redacted>@", text)
+    text = re.sub(r"(?i)\b(mysql|oracle|impala)://[^\s/@]+:[^\s/@]+@", r"\1://<redacted>@", text)
     return text[:500]
 
 
@@ -2035,6 +2063,18 @@ def admin_update_datasource(name: str, payload: Any = Body(...), x_db_admin_toke
     return {"code": 0, "data": data}
 
 
+@app.delete("/admin/datasources")
+def admin_delete_datasource_by_body(payload: Any = Body(...), x_db_admin_token: Optional[str] = Header(default=None), expected_revision: Optional[str] = Header(default=None, alias="If-Match")) -> Dict[str, Any]:
+    _require_admin_header(x_db_admin_token)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="datasource delete request must be an object")
+    name = payload.get("name")
+    if not isinstance(name, str) or not name or len(name) > 255 or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise HTTPException(status_code=400, detail="datasource name is invalid")
+    data = _admin_mutate_datasources("delete", name, None, expected_revision)
+    return {"code": 0, "data": data}
+
+
 @app.delete("/admin/datasources/{name}")
 def admin_delete_datasource(name: str, x_db_admin_token: Optional[str] = Header(default=None), expected_revision: Optional[str] = Header(default=None, alias="If-Match")) -> Dict[str, Any]:
     _require_admin_header(x_db_admin_token)
@@ -2087,8 +2127,71 @@ def admin_discover_owners(payload: Any = Body(...), x_db_admin_token: Optional[s
 def admin_test_datasource(payload: Any = Body(...), x_db_admin_token: Optional[str] = Header(default=None)) -> Dict[str, Any]:
     _require_admin_header(x_db_admin_token)
     request = _parse_admin_request(payload)
-    fields = _validate_admin_fields(request, creating=True)
+    fields = _validate_admin_fields(request, creating=False)
+    if not fields.get("password"):
+        saved = DATASOURCES.get(fields["name"])
+        requested_kind = str(request.type or "").strip().lower()
+        if saved is not None and saved.source_type == requested_kind and saved.password:
+            fields["password"] = saved.password
+        else:
+            raise HTTPException(status_code=400, detail="password is required to test this datasource")
+
     started = time.monotonic()
+    if fields["type"] == "impala":
+        hosts = list(fields["hosts"])
+
+        def probe_host(host: str) -> Dict[str, Any]:
+            host_started = time.monotonic()
+            acquired = _query_semaphore.acquire(timeout=1)
+            if not acquired:
+                return {
+                    "host": host, "port": fields["port"], "ok": False,
+                    "elapsedMs": int((time.monotonic() - host_started) * 1000),
+                    "error": "db-proxy 当前连接测试繁忙，请稍后重试",
+                }
+            connection = None
+            cursor = None
+            try:
+                single_host_fields = {**fields, "host": host, "hosts": [host]}
+                ds = DataSource(single_host_fields)
+                connection = ds.connect(5, 5)
+                cursor = connection.cursor()
+                cursor.execute("SELECT 1")
+                if cursor.fetchone() is None:
+                    raise RuntimeError("probe query returned no rows")
+                return {
+                    "host": host, "port": fields["port"], "ok": True,
+                    "elapsedMs": int((time.monotonic() - host_started) * 1000),
+                }
+            except Exception as exc:
+                return {
+                    "host": host, "port": fields["port"], "ok": False,
+                    "elapsedMs": int((time.monotonic() - host_started) * 1000),
+                    "error": _redact_admin_error(exc, str(fields.get("password") or "")),
+                }
+            finally:
+                if cursor is not None:
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
+                if connection is not None:
+                    try:
+                        connection.close()
+                    except Exception:
+                        pass
+                _query_semaphore.release()
+
+        with ThreadPoolExecutor(max_workers=min(4, len(hosts), MAX_CONCURRENT)) as executor:
+            results = list(executor.map(probe_host, hosts))
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        succeeded = sum(1 for result in results if result["ok"])
+        ok = succeeded == len(results)
+        data: Dict[str, Any] = {"ok": ok, "elapsedMs": elapsed_ms, "results": results}
+        if not ok:
+            data["error"] = f"Impala 主机测试失败：成功 {succeeded}/{len(results)}"
+        return {"code": 0, "data": data}
+
     if not _query_semaphore.acquire(timeout=1):
         return {"code": 0, "data": {"ok": False, "elapsedMs": 0, "error": "db-proxy 当前连接测试繁忙，请稍后重试"}}
     connection = None
@@ -2101,11 +2204,9 @@ def admin_test_datasource(payload: Any = Body(...), x_db_admin_token: Optional[s
         if cursor.fetchone() is None:
             raise RuntimeError("probe query returned no rows")
         return {"code": 0, "data": {"ok": True, "elapsedMs": int((time.monotonic() - started) * 1000)}}
-    except HTTPException:
-        raise
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        return {"code": 0, "data": {"ok": False, "elapsedMs": elapsed_ms, "error": _redact_admin_error(exc, str(request.password or ""))}}
+        return {"code": 0, "data": {"ok": False, "elapsedMs": elapsed_ms, "error": _redact_admin_error(exc, str(fields.get("password") or ""))}}
     finally:
         if cursor is not None:
             try:

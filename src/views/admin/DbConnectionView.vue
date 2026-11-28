@@ -11,6 +11,7 @@ import {
   updateDbConnection,
   type DbConnection,
   type DbConnectionPayload,
+  type DbConnectionTestResult,
   type DbConnectionType
 } from '@/api/db-connections'
 
@@ -21,21 +22,37 @@ const loading = ref(false)
 const loadError = ref('')
 const dialogVisible = ref(false)
 const isEditing = ref(false)
+const hasStoredPassword = ref(false)
 const saving = ref(false)
 const deletingName = ref('')
 const testing = ref(false)
 const discoveringOwners = ref(false)
 const ownerOptions = ref<string[]>([])
-const testResult = ref<{ ok: boolean; elapsedMs: number; error?: string } | null>(null)
+const testResult = ref<DbConnectionTestResult | null>(null)
+
+type ConnectionHealth = {
+  status: 'checking' | 'healthy' | 'failed'
+  elapsedMs?: number
+  error?: string
+}
+const connectionHealth = reactive<Record<string, ConnectionHealth>>({})
+let healthCheckRun = 0
 
 const form = reactive<DbConnectionPayload>({
   name: '', label: '', type: 'mysql', host: '', port: 3306, user: '', database: '',
   serviceName: '', owner: '', owners: [], charset: 'utf8mb4', rowLimit: '', readOnly: true, password: ''
 })
 
-const defaultPort: Record<DbConnectionType, number> = { mysql: 3306, oracle: 1521, doris: 9030 }
-const typeLabels: Record<DbConnectionType, string> = { mysql: 'MySQL', oracle: 'Oracle', doris: 'Doris' }
+const defaultPort: Record<DbConnectionType, number> = { mysql: 3306, oracle: 1521, doris: 9030, impala: 21050 }
+const typeLabels: Record<DbConnectionType, string> = { mysql: 'MySQL', oracle: 'Oracle', doris: 'Doris', impala: 'Impala' }
 function connectionTypeLabel(type: DbConnectionType): string { return typeLabels[type] || type }
+function parseImpalaHosts(value: string): string[] {
+  return [...new Set(value.split(/[\s,]+/).map((host) => host.trim()).filter(Boolean))]
+}
+function connectionAddress(connection: DbConnection): string {
+  const hosts = connection.type === 'impala' && connection.hosts?.length ? connection.hosts : [connection.host]
+  return hosts.map((host) => `${host}:${connection.port}`).join(', ')
+}
 const keyword = ref('')
 const currentPage = ref(1)
 const pageSize = ref(16)
@@ -45,7 +62,8 @@ const sortOrder = ref<'ascending' | 'descending' | null>(null)
 const typeCounts = computed(() => ({
   mysql: connections.value.filter((item) => item.type === 'mysql').length,
   oracle: connections.value.filter((item) => item.type === 'oracle').length,
-  doris: connections.value.filter((item) => item.type === 'doris').length
+  doris: connections.value.filter((item) => item.type === 'doris').length,
+  impala: connections.value.filter((item) => item.type === 'impala').length
 }))
 const activeConnections = computed(() => connections.value.filter((item) => item.type === activeType.value))
 
@@ -55,7 +73,7 @@ const filteredConnections = computed(() => {
     if (!terms.length) return true
     const searchable = [
       item.label, item.name, typeLabels[item.type] || item.type, item.type,
-      item.host, String(item.port), item.user, item.database, item.serviceName, item.owner
+      item.host, ...(item.hosts || []), String(item.port), item.user, item.database, item.serviceName, item.owner
     ].filter(Boolean).join(' ').toLocaleLowerCase()
     return terms.every((term) => searchable.includes(term))
   })
@@ -67,7 +85,7 @@ const filteredConnections = computed(() => {
     let result = 0
     switch (sortProp.value) {
       case 'name': result = compareText(left.label || left.name, right.label || right.name); break
-      case 'host': result = compareText(left.host, right.host) || left.port - right.port; break
+      case 'host': result = compareText((left.hosts || [left.host]).join(','), (right.hosts || [right.host]).join(',')) || left.port - right.port; break
       case 'user': result = compareText(left.user, right.user); break
       case 'database': result = compareText(left.database || left.serviceName, right.database || right.serviceName); break
       case 'hasPassword': result = Number(left.hasPassword) - Number(right.hasPassword); break
@@ -98,18 +116,68 @@ function onSortChange({ prop, order }: { prop: string; order: 'ascending' | 'des
 }
 
 async function refresh() {
+  const runId = ++healthCheckRun
   loading.value = true
   loadError.value = ''
   try {
     const result = await listDbConnections()
+    if (runId !== healthCheckRun) return
     connections.value = result.datasources
     revision.value = result.revision
+    for (const name of Object.keys(connectionHealth)) delete connectionHealth[name]
+    for (const connection of result.datasources) connectionHealth[connection.name] = { status: 'checking' }
+    void checkConnectionHealth(result.datasources, runId)
   } catch (error) {
+    if (runId !== healthCheckRun) return
     loadError.value = error instanceof Error ? error.message : String(error)
     ElMessage.error(`加载数据库连接失败：${loadError.value}`)
   } finally {
-    loading.value = false
+    if (runId === healthCheckRun) loading.value = false
   }
+}
+
+async function checkConnectionHealth(items: DbConnection[], runId: number) {
+  for (const connection of items) {
+    if (runId !== healthCheckRun) return
+    try {
+      const result = await testDbConnection({
+        name: connection.name,
+        label: connection.label || '',
+        type: connection.type,
+        host: connection.host,
+        hosts: connection.type === 'impala' ? (connection.hosts?.length ? connection.hosts : [connection.host]) : undefined,
+        port: connection.port,
+        user: connection.user,
+        database: connection.database || '',
+        serviceName: connection.serviceName || '',
+        owner: connection.owner,
+        owners: connection.owners,
+        charset: connection.charset || '',
+        rowLimit: connection.rowLimit || '',
+        readOnly: connection.readOnly,
+        password: ''
+      })
+      if (runId !== healthCheckRun) return
+      const failedHosts = result.results?.filter((item) => !item.ok)
+        .map((item) => `${item.host}:${item.port} ${item.error || '连接失败'}`).join('；')
+      connectionHealth[connection.name] = {
+        status: result.ok ? 'healthy' : 'failed',
+        elapsedMs: result.elapsedMs,
+        error: result.ok ? undefined : [result.error, failedHosts].filter(Boolean).join('；') || '连接测试失败'
+      }
+    } catch (error) {
+      if (runId !== healthCheckRun) return
+      connectionHealth[connection.name] = {
+        status: 'failed',
+        elapsedMs: 0,
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+}
+
+function connectionRowClassName({ row }: { row: DbConnection }): string {
+  return connectionHealth[row.name]?.status === 'failed' ? 'connection-row-failed' : ''
 }
 
 function resetForm() {
@@ -117,6 +185,7 @@ function resetForm() {
     name: '', label: '', type: 'mysql', host: '', port: 3306, user: '', database: '',
     serviceName: '', owner: '', owners: [], charset: 'utf8mb4', rowLimit: '', readOnly: true, password: ''
   })
+  hasStoredPassword.value = false
   ownerOptions.value = []
   testResult.value = null
 }
@@ -134,11 +203,12 @@ function openEdit(connection: DbConnection) {
   if (saving.value || deletingName.value) return
   resetForm()
   isEditing.value = true
+  hasStoredPassword.value = connection.hasPassword
   Object.assign(form, {
     name: connection.name,
     label: connection.label || '',
     type: connection.type,
-    host: connection.host,
+    host: connection.type === 'impala' ? (connection.hosts || [connection.host]).join('\n') : connection.host,
     port: connection.port,
     user: connection.user,
     database: connection.database || '',
@@ -156,20 +226,25 @@ function openEdit(connection: DbConnection) {
 
 function validate(requirePassword: boolean): string {
   if (!form.name.trim()) return '请输入连接名称'
-  if (!form.host.trim()) return '请输入主机地址'
+  const impalaHosts = form.type === 'impala' ? parseImpalaHosts(form.host) : []
+  if (form.type === 'impala' ? !impalaHosts.length : !form.host.trim()) return form.type === 'impala' ? '请输入至少一个 Impala 主机' : '请输入主机地址'
+  if (form.type === 'impala' && impalaHosts.length > 8) return '最多可配置 8 个 Impala 主机'
   if (!Number.isInteger(Number(form.port)) || Number(form.port) < 1 || Number(form.port) > 65535) return '请输入有效端口'
   if (!form.user.trim()) return '请输入用户名'
   if (form.type === 'oracle' && !form.serviceName.trim()) return 'Oracle 连接必须填写 Service Name'
   if (form.type !== 'oracle' && !form.database.trim()) return '请输入数据库名'
-  if (requirePassword && !form.password) return '连接测试需要输入密码'
+  if (requirePassword && !form.password && (!isEditing.value || !hasStoredPassword.value)) return '请填写连接密码'
   if (!isEditing.value && !form.password) return '新增连接必须填写密码'
   return ''
 }
 
 function payload(): DbConnectionPayload {
+  const hosts = form.type === 'impala' ? parseImpalaHosts(form.host) : undefined
   return {
     ...form,
-    name: form.name.trim(), label: form.label.trim(), host: form.host.trim(),
+    name: form.name.trim(), label: form.label.trim(),
+    host: form.type === 'impala' ? (hosts?.[0] || '') : form.host.trim(),
+    hosts,
     user: form.user.trim(), database: form.database.trim(), serviceName: form.serviceName.trim(),
     owner: form.type === 'oracle' ? form.owner?.trim() || undefined : undefined,
     owners: form.type === 'oracle' ? [...new Set((form.owners || []).map((owner) => owner.trim().toUpperCase()).filter(Boolean))] : undefined,
@@ -270,7 +345,7 @@ onMounted(refresh)
     <div class="toolbar">
       <div class="toolbar-copy">
         <span class="toolbar-title">数据库连接</span>
-        <span class="tip">管理查询工作台使用的 MySQL、Oracle 与 Doris 数据源</span>
+        <span class="tip">管理查询工作台使用的 MySQL、Oracle、Doris 与 Impala 数据源</span>
       </div>
       <div class="toolbar-actions">
         <el-input v-model="keyword" class="keyword-search" :prefix-icon="Search" clearable placeholder="搜索名称、主机、用户、数据库…" />
@@ -293,6 +368,9 @@ onMounted(refresh)
       <el-tab-pane name="doris">
         <template #label><span class="connection-tab-label">Doris <el-tag size="small" effect="plain">{{ typeCounts.doris }}</el-tag></span></template>
       </el-tab-pane>
+      <el-tab-pane name="impala">
+        <template #label><span class="connection-tab-label">Impala <el-tag size="small" effect="plain">{{ typeCounts.impala }}</el-tag></span></template>
+      </el-tab-pane>
     </el-tabs>
 
     <div class="list-shell">
@@ -302,6 +380,7 @@ onMounted(refresh)
           border
           height="100%"
           class="connection-table"
+          :row-class-name="connectionRowClassName"
           @sort-change="onSortChange"
         >
           <el-table-column prop="name" label="数据源" min-width="180" sortable="custom">
@@ -311,7 +390,7 @@ onMounted(refresh)
             </template>
           </el-table-column>
           <el-table-column prop="host" label="连接地址" min-width="210" sortable="custom">
-            <template #default="{ row }"><span class="mono">{{ row.host }}:{{ row.port }}</span></template>
+            <template #default="{ row }"><span class="mono">{{ connectionAddress(row) }}</span></template>
           </el-table-column>
           <el-table-column prop="user" label="用户名" min-width="130" sortable="custom" />
           <el-table-column prop="database" label="数据库 / 服务名" min-width="160" sortable="custom">
@@ -322,6 +401,16 @@ onMounted(refresh)
           </el-table-column>
           <el-table-column prop="hasPassword" label="认证" width="110" align="center" sortable="custom">
             <template #default="{ row }"><el-tag size="small" :type="row.hasPassword ? 'success' : 'warning'">{{ row.hasPassword ? '已配置密码' : '未配置密码' }}</el-tag></template>
+          </el-table-column>
+          <el-table-column label="连接状态" width="120" align="center">
+            <template #default="{ row }">
+              <el-tooltip v-if="connectionHealth[row.name]?.status === 'failed' && connectionHealth[row.name]?.error" :content="connectionHealth[row.name]?.error" placement="top">
+                <el-tag size="small" type="danger">失败</el-tag>
+              </el-tooltip>
+              <el-tag v-else-if="connectionHealth[row.name]?.status === 'healthy'" size="small" type="success">正常</el-tag>
+              <el-tag v-else size="small" type="info">检测中</el-tag>
+              <div v-if="connectionHealth[row.name]?.elapsedMs !== undefined" class="health-elapsed">{{ connectionHealth[row.name]?.elapsedMs }} ms</div>
+            </template>
           </el-table-column>
           <el-table-column prop="readOnly" label="访问模式" width="105" align="center" sortable="custom">
             <template #default="{ row }"><el-tag size="small" :type="row.readOnly ? 'info' : 'warning'">{{ row.readOnly ? '只读' : '读写' }}</el-tag></template>
@@ -368,15 +457,19 @@ onMounted(refresh)
           </el-form-item>
           <el-form-item label="数据库类型" required>
             <el-select v-model="form.type" :disabled="saving || isEditing" style="width: 100%" @change="onTypeChange">
-              <el-option label="MySQL" value="mysql" /><el-option label="Oracle" value="oracle" /><el-option label="Doris" value="doris" />
+              <el-option label="MySQL" value="mysql" /><el-option label="Oracle" value="oracle" /><el-option label="Doris" value="doris" /><el-option label="Impala" value="impala" />
             </el-select>
           </el-form-item>
-          <el-form-item label="主机" required><el-input v-model="form.host" :disabled="saving" placeholder="数据库主机名或 IP" /></el-form-item>
+          <el-form-item v-if="form.type === 'impala'" label="主机列表" required>
+            <el-input v-model="form.host" type="textarea" :rows="3" :disabled="saving" placeholder="每行一个主机，也可用逗号或空格分隔" />
+            <span class="field-note">最多 8 个主机；连接测试会逐个检查所有主机，共用下方端口。</span>
+          </el-form-item>
+          <el-form-item v-else label="主机" required><el-input v-model="form.host" :disabled="saving" placeholder="数据库主机名或 IP" /></el-form-item>
           <el-form-item label="端口" required><el-input-number v-model="form.port" :min="1" :max="65535" :disabled="saving" controls-position="right" style="width: 100%" /></el-form-item>
           <el-form-item label="用户名" required><el-input v-model="form.user" :disabled="saving" /></el-form-item>
           <el-form-item v-if="form.type !== 'oracle'" label="数据库名" required><el-input v-model="form.database" :disabled="saving" /></el-form-item>
           <el-form-item v-if="form.type === 'oracle'" label="Oracle Service Name" required><el-input v-model="form.serviceName" :disabled="saving" placeholder="必须明确填写服务名" /></el-form-item>
-          <el-form-item v-else label="字符集"><el-input v-model="form.charset" :disabled="saving" placeholder="例如 utf8mb4" /></el-form-item>
+          <el-form-item v-else-if="form.type === 'mysql' || form.type === 'doris'" label="字符集"><el-input v-model="form.charset" :disabled="saving" placeholder="例如 utf8mb4" /></el-form-item>
           <el-form-item v-if="form.type === 'oracle'" label="默认 Owner / Schema">
             <el-input v-model="form.owner" :disabled="saving" placeholder="可选，留空使用 Oracle 登录账号默认 schema" />
             <span class="field-note">用于默认查询上下文；不影响 Service Name。旧配置未设置 owner 时仍兼容回退到连接名称。</span>
@@ -392,13 +485,19 @@ onMounted(refresh)
           </el-form-item>
           <el-form-item v-if="form.type === 'oracle'" label="行数限制模式"><el-select v-model="form.rowLimit" :disabled="saving" clearable placeholder="自动探测"><el-option label="自动探测" value="" /><el-option label="FETCH (12c+)" value="fetch" /><el-option label="ROWNUM (11g)" value="rownum" /></el-select></el-form-item>
           <el-form-item label="数据库密码" :required="!isEditing">
-            <el-input v-model="form.password" type="password" show-password autocomplete="new-password" :disabled="saving" :placeholder="isEditing ? '留空表示保留现有密码；测试连接需输入密码' : '新增连接必须填写密码'" />
-            <span v-if="isEditing" class="field-note">密码不会回显。保存时留空保留当前密码；临时连接测试需要输入密码。</span>
+            <el-input v-model="form.password" type="password" show-password autocomplete="new-password" :disabled="saving" :placeholder="isEditing ? '留空保留现有密码；测试连接可直接复用' : '新增连接必须填写密码'" />
+            <span v-if="isEditing" class="field-note">密码不会回显。保存时留空保留当前密码；测试连接时也会使用已保存密码。</span>
           </el-form-item>
           <el-form-item label="访问限制" class="readonly-item"><el-checkbox v-model="form.readOnly" :disabled="saving">只读连接</el-checkbox></el-form-item>
         </div>
         <el-alert v-if="testResult" class="test-result" :type="testResult.ok ? 'success' : 'error'" :closable="false" show-icon>
           <template #title>{{ testResult.ok ? `连接成功 · ${testResult.elapsedMs} ms` : testResult.error || '连接测试失败' }}</template>
+          <div v-if="testResult.results?.length" class="host-test-results">
+            <div v-for="node in testResult.results" :key="`${node.host}:${node.port}`" class="host-test-row">
+              <el-tag size="small" :type="node.ok ? 'success' : 'danger'">{{ node.host }}:{{ node.port }} · {{ node.ok ? `成功 · ${node.elapsedMs} ms` : `失败 · ${node.elapsedMs} ms` }}</el-tag>
+              <span v-if="node.error" class="host-test-error">{{ node.error }}</span>
+            </div>
+          </div>
         </el-alert>
       </el-form>
       <template #footer>
@@ -444,6 +543,9 @@ onMounted(refresh)
 .table-wrap { position: relative; flex: 1; min-height: 0; padding-top: 12px; overflow: hidden; }
 .connection-table { width: 100%; height: 100%; }
 .connection-table :deep(.el-table__inner-wrapper::before) { display: none; }
+.connection-table :deep(.connection-row-failed > td.el-table__cell) { background-color: var(--el-color-danger-light-9); }
+.connection-table :deep(.el-table__body tr.connection-row-failed:hover > td.el-table__cell) { background-color: var(--el-color-danger-light-8); }
+.health-elapsed { margin-top: 3px; color: var(--bd-muted); font-size: 10px; }
 .source-name { color: var(--bd-text); font-weight: 600; }
 .source-key { margin-top: 3px; color: var(--bd-muted); font-size: 11px; }
 .mono { font-family: var(--bd-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
@@ -464,6 +566,9 @@ onMounted(refresh)
 .field-note { display: block; margin-top: 5px; color: var(--bd-muted); font-size: 11px; line-height: 1.45; }
 .readonly-item { align-self: end; }
 .test-result { margin-top: 4px; }
+.host-test-results { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.host-test-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.host-test-error { color: var(--bd-muted); font-size: 11px; overflow-wrap: anywhere; }
 .dialog-footer { display: flex; align-items: center; width: 100%; gap: 8px; }
 .footer-spacer { flex: 1; }
 @media (max-width: 1050px) {

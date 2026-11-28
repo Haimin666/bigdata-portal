@@ -58,7 +58,7 @@ async function refreshEngineMapFromProxy() {
   }
 }
 
-async function proxyAdmin(req, res, method, endpoint, body, { refresh = false } = {}) {
+async function proxyAdmin(req, res, method, endpoint, body, { refresh = false, timeoutMs = 12000 } = {}) {
   if (!config.dbProxyUrl) {
     return res.status(503).json({ code: 503, msg: 'db-proxy 未配置' })
   }
@@ -67,7 +67,7 @@ async function proxyAdmin(req, res, method, endpoint, body, { refresh = false } 
   }
   const headers = { 'X-DB-Admin-Token': config.dbProxyAdminToken }
   if (method === 'DELETE' && req.get('if-match')) headers['If-Match'] = req.get('if-match')
-  const options = { method, headers, signal: AbortSignal.timeout(12000) }
+  const options = { method, headers, signal: AbortSignal.timeout(timeoutMs) }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     options.body = JSON.stringify(body)
@@ -100,14 +100,35 @@ export function setupDbConfig(app, auth) {
   router.post('/datasources', (req, res) =>
     proxyAdmin(req, res, 'POST', '/admin/datasources', req.body, { refresh: true }))
 
-  router.post('/test', (req, res) =>
-    proxyAdmin(req, res, 'POST', '/admin/datasources/test', req.body))
+  router.post('/test', (req, res) => {
+    if (req.body?.type !== 'impala') return proxyAdmin(req, res, 'POST', '/admin/datasources/test', req.body)
+    const hosts = Array.isArray(req.body?.hosts)
+      ? req.body.hosts
+      : String(req.body?.host || '').split(/[\\s,]+/).filter(Boolean)
+    const timeoutMs = Math.min(90000, Math.max(12000, hosts.length * 10000 + 5000))
+    return proxyAdmin(req, res, 'POST', '/admin/datasources/test', req.body, { timeoutMs })
+  })
 
   router.post('/discover-owners', (req, res) =>
     proxyAdmin(req, res, 'POST', '/admin/datasources/discover-owners', req.body))
 
   router.put('/datasources/:name', datasourceName, (req, res) =>
     proxyAdmin(req, res, 'PUT', `/admin/datasources/${encodeURIComponent(req.datasourceName)}`, req.body, { refresh: true }))
+
+  router.delete('/datasources', async (req, res) => {
+    const name = req.body?.name
+    if (typeof name !== 'string' || !name || name.length > 255 || /[\\u0000-\\u001f\\u007f]/.test(name)) {
+      return res.status(400).json({ code: 400, msg: '数据源名称无效' })
+    }
+    try {
+      if (isReferencedByPermission(name)) {
+        return res.status(409).json({ code: 409, msg: '该数据源仍被用户或角色的数据权限规则引用，不能删除' })
+      }
+    } catch {
+      return res.status(503).json({ code: 503, msg: '无法确认数据权限规则，暂不能删除该数据源' })
+    }
+    return proxyAdmin(req, res, 'DELETE', '/admin/datasources', { name }, { refresh: true })
+  })
 
   router.delete('/datasources/:name', datasourceName, async (req, res) => {
     try {
