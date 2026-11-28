@@ -47,8 +47,8 @@ export async function schemaFields(db, table, executionMode = 'thrift') {
  * @param {string} sql SQL 文本
  * @param {{ writeUnlocked?: boolean, timeoutMs?: number, executionMode?: string }} [opts]
  */
-export async function query(sql, { writeUnlocked = false, timeoutMs = 120000, executionMode = 'thrift' } = {}) {
-  const payload = { kind: 'sql', sql, writeUnlocked, timeoutMs, executionMode }
+export async function query(sql, { writeUnlocked = false, timeoutMs = 120000, executionMode = 'thrift', schedulerPool, requestId } = {}) {
+  const payload = { kind: 'sql', sql, writeUnlocked, timeoutMs, executionMode, schedulerPool, requestId }
   // 写解锁凭证:仅当 writeUnlocked=true 时附加共享密钥头,供 db-proxy 侧服务端校验(S1)
   const headers = {}
   if (writeUnlocked) headers['X-Spark-Write'] = config.dbProxyWriteToken
@@ -68,10 +68,10 @@ export async function query(sql, { writeUnlocked = false, timeoutMs = 120000, ex
  */
 export async function submitJob(
   sql,
-  { kind = 'sql', writeUnlocked = false, timeoutMs = 600000, executionMode = 'thrift' } = {}
+  { kind = 'sql', writeUnlocked = false, timeoutMs = 600000, executionMode = 'thrift', schedulerPool } = {}
 ) {
   if (kind !== 'sql' && kind !== 'export') throw new Error('Spark 工作台仅支持 SparkSQL')
-  const payload = { kind, sql, writeUnlocked, timeoutMs, executionMode }
+  const payload = { kind, sql, writeUnlocked, timeoutMs, executionMode, schedulerPool }
   const headers = {}
   if (writeUnlocked) headers['X-Spark-Write'] = config.dbProxyWriteToken
   const res = await proxy(kind === 'export' ? '/spark/export/jobs' : '/spark/jobs', {
@@ -117,8 +117,8 @@ export async function status(executionMode = 'thrift') {
 }
 
 /** 取消当前正在执行的 Spark SQL(前端"停止"按钮) */
-export async function cancel(executionMode = 'thrift') {
-  const res = await proxy('/spark/cancel', { method: 'POST', body: JSON.stringify({ executionMode }), timeoutMs: 10000 })
+export async function cancel(executionMode = 'thrift', requestId) {
+  const res = await proxy('/spark/cancel', { method: 'POST', body: JSON.stringify({ executionMode, requestId }), timeoutMs: 10000 })
   return res.data
 }
 

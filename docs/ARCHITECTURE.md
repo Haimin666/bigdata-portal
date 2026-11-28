@@ -122,9 +122,9 @@ src/
 |---|---|
 | `main.py` | FastAPI 入口:数据源加载、路由、鉴权、护栏(限流/并发信号量) |
 | `impala_engine.py` | Impala SQL 类型检查/修复;元数据读取通过本地 JSON 缓存复用,类型检查与表目录共用 |
-| `spark_thrift_engine.py` | Spark SQL Thrift 通道:通过 Beeline / HiveServer2 执行;进程级任务管理、输出日志增量回显、取消、有限结果解析及 Thrift SQL HDFS CSV 导出 |
+| `spark_thrift_engine.py` | Spark SQL Thrift 通道:每条 SQL 用独立 Beeline / HiveServer2 会话执行;各会话进程与取消状态隔离、总并发有界、输出日志增量回显、有限结果解析及 Thrift SQL HDFS CSV 导出 |
 | `spark_session_engine.py` | Spark SQL Session 适配器:复用 `spark_engine.SparkEngine` 的历史 YARN client 生命周期,执行 Spark SQL 与 HDFS 导出;不是 `spark-sql` shell |
-| `spark_engine.py` | Spark 共享任务管理与历史 SparkSession 生命周期实现;`SparkJobManager` 记录每个异步任务的执行模式并路由到对应适配器 |
+| `spark_engine.py` | Spark 共享任务管理与历史 SparkSession 生命周期实现;`SparkJobManager` 按执行模式和引擎并发上限调度异步任务（Thrift 取 `maxConcurrentJobs`，SparkSession 固定串行）并路由到对应适配器 |
 | `flink_engine.py` | Flink SQL 引擎:流/批双模式,支持 connector jar(paimon/mysql-cdc/kafka/hbase) |
 | `flink_prejob.py` | Flink PreJob 通道:pyflink 脚本生成 + `yarn-per-job` 提交 + YARN 状态/日志/cancel |
 | `flink_connectors.py` | Flink 连接器元数据:批量建表/DDL 生成/表探测 |
@@ -136,9 +136,9 @@ src/
 - **数据库查询资源隔离**:网关从已认证会话/API Token 提取主体，以 `dbProxyIdentitySecret`（未配置时兼容回退 `dbProxyToken`）签发短时 HMAC 身份头；db-proxy 验签后同时实施全局 `maxConcurrent`/`maxQps` 与主体级 `maxConcurrentPerSubject`（默认 2）/`maxQpsPerSubject`（默认 3）。用户隔离键为 `user:<username>`，外部 API Token 为 `token:<id>`；无有效签名的 MySQL/Oracle/Impala 查询拒绝执行。全局上限仍是总资源硬上限；配额计数在单个 db-proxy 进程内，不跨多实例共享。
 - **Spark 查询结果限制**:SparkSQL 与 SparkSession 保持相同结果结构与行数上限。SparkSQL/Thrift 在 SQL 层追加/收紧 LIMIT 并解析 Beeline 有界输出;SparkSession 通过相同限行规则有界收集;达到上限时标记 truncated。HDFS 导出由对应引擎执行。
 - **Spark 引擎选择**:工作台将 `SparkSQL`(Thrift) 与 `SparkSession`(历史 YARN client PySpark Session)列为两个独立引擎，不提供混在 SparkSQL 下的执行模式下拉。底层 API 继续使用 `executionMode: "thrift" | "session"`;旧调用缺省为 `thrift` 以保持兼容。SparkSession 不是 `spark-sql` 命令行。Thrift 使用 `spark` 配置段的 JDBC/Beeline 字段;session 使用同段已有的 `master`、YARN `queue`、executor 与 `sparkConf` 等字段。
-- **Spark Thrift 生命周期**:db-proxy 通过参数数组启动 `$SPARK_HOME/bin/beeline`,连接配置默认 `jdbc:hive2://127.0.0.1:10001/default` 与用户 `root`;每个请求模式路由到对应适配器，不因失败切换或重试另一模式。
+- **Spark Thrift 生命周期**:db-proxy 为每条同步或异步 SQL 启动独立 Beeline/JDBC 会话；请求可传 `schedulerPool`，执行器通过 Beeline `--hiveconf spark.sql.thriftserver.scheduler.pool=<pool>` 将资源池传入该会话，再执行原 SQL，由 Thrift Server 将该操作分配到 Spark Fair Scheduler 对应资源池。`spark.maxConcurrentJobs` 约束所有 Thrift 会话的同时执行数，默认 2；SparkSession 异步任务仍单任务串行。同步查询的取消请求携带 `requestId`，定位到对应 Beeline 进程，避免并行时误取消其他查询。连接配置默认 `jdbc:hive2://127.0.0.1:10001/default` 与用户 `root`，失败不切换或重试另一模式。
 - **Spark 取消与日志**:任务状态、取消、日志/Stage 状态、Schema 补全及 HDFS 导出均按请求的 `executionMode` 路由;两种模式共享门户权限检查与响应结构。失败请求不会重试另一模式。
-- **引擎路由**:`/dbs`、`/query`(MySQL/Oracle/Doris/Impala)、`/acl`、`/spark/*`、`/flink/*`、`/prejob/*`、`/flink/status` 等;异步 query job 状态按 `queued → running → done/failed/cancelled` 更新;Impala 使用该通道,工作台提供 AI 自动修复开关并随异步 job 传至 db-proxy;db-proxy 执行服务端类型检查及可选 AI SQL 修复,连接/校验/SQL 执行/结果读取进度日志随 job 状态返回;数据库任务失败时按错误类别返回中文排查提示并保留脱敏后的驱动详情;SparkSQL 与 SparkSession 是两个门户引擎，分别走 Spark Thrift 和历史 PySpark Session 适配器
+- **引擎路由**:`/dbs`、`/query`(MySQL/Oracle/Doris/Impala)、`/acl`、`/spark/*`、`/flink/*`、`/prejob/*`、`/flink/status` 等;异步 query job 状态按 `queued → running → done/failed/cancelled` 更新;Impala 使用该通道,工作台提供 AI 自动修复开关并随异步 job 传至 db-proxy;db-proxy 执行服务端类型检查及可选 AI SQL 修复,连接/校验/SQL 执行/结果读取进度日志随 job 状态返回;数据库任务失败时按错误类别返回中文排查提示并保留脱敏后的驱动详情;SparkSQL 与 SparkSession 是两个门户引擎，分别走 Spark Thrift 和历史 PySpark Session 适配器；Thrift `/api/spark/jobs` 支持 `schedulerPool`，多个独立 job 并发上限由 `spark.maxConcurrentJobs` 控制
 - **元数据与补全**:`/owners`、`/tables`、`/fields`(detail=1 注释/可空/键)、`/ddl`、`/schema`(全量表+字段扁平元数据,供前端补全)支持可选 `schemaName`;owner 列表从 `ALL_TABLES` 获取；元数据请求显式传空 `schemaName` 时读取配置 allowlist 或账号可见的全部 owner，省略参数时兼容默认 `owner`；`/api/db/owners` 与整库枚举遵循网关整库读取权限；`/explain`(MySQL EXPLAIN FORMAT=JSON / Oracle EXPLAIN PLAN+DBMS_XPLAN);Oracle Service Name 独立用于连接；`/acl` 暴露 `serviceName`、可选默认 `owner` 与 `owners` allowlist，工作台按连接 ID 路由并按 schema 读取，但授权仍使用唯一数据源 `name`；Impala 表清单/字段结构持久化在 db-proxy 本地 `data/impala-schema-cache.json`,服务重启后复用,字段/表引用错误触发相关表结构刷新
 - **写审计**:MySQL/Oracle/Doris 写 SQL(INSERT/UPDATE/DELETE/DDL)执行后追加 `audit/audit-db.log`(JSON Lines:时间/数据源/sql 截断 500/影响行数/耗时/来源);只读拦截的写尝试同样记录
 

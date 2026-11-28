@@ -1014,8 +1014,8 @@ function dedentLines(editor: monaco.editor.IStandaloneCodeEditor): void {
   const ops: monaco.editor.IIdentifiedSingleEditOperation[] = []
   for (let l = sel.startLineNumber; l <= sel.endLineNumber; l++) {
     const line = model.getLineContent(l)
-    const lead = line.match(/^ {0,2}/)?.[0].length ?? 0
-    if (lead > 0) ops.push({ range: new monaco.Range(l, 1, l, line.length + 1), text: line.slice(lead) })
+    const indent = line.match(/^\t|^ {1,2}/)?.[0] ?? ''
+    if (indent) ops.push({ range: new monaco.Range(l, 1, l, line.length + 1), text: line.slice(indent.length) })
   }
   editor.executeEdits('dedent', ops)
   // 文本变化后恢复原选区(Monaco 自动 clamp 越界列),与旧 CM 缩进不改选区一致
@@ -1074,7 +1074,7 @@ onMounted(() => {
     suggestOnTriggerCharacters: true,
     acceptSuggestionOnEnter: 'on',
     tabSize: 2,
-    insertSpaces: true,
+    insertSpaces: false,
     scrollbar: { verticalScrollbarSize: 10, horizontalScrollbarSize: 10 }
   })
   attachModel(props.modelId)
@@ -1098,7 +1098,7 @@ onMounted(() => {
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyF, () => emit('format'))
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Slash, () => commentSelection(editor!))
 
-  // Ctrl+Tab 显式缩进；Shift+Tab 反缩进。普通 Tab 保留 Monaco 补全选词/默认缩进行为。
+  // Tab 与 Ctrl+Tab 插入 tab 字符缩进；Shift+Tab 反缩进。补全列表聚焦时，Tab 仍用于接受候选。
   editor.onKeyDown((e) => {
     if (e.keyCode === monaco.KeyCode.KeyF && (e.ctrlKey || e.metaKey) && !e.altKey) {
       e.preventDefault()
@@ -1133,7 +1133,7 @@ function indentLines(target: monaco.editor.IStandaloneCodeEditor): void {
   if (!selection.isEmpty() || selection.startLineNumber !== selection.endLineNumber) {
     const model = target.getModel()
     if (!model) return
-    const indent = ' '.repeat(model.getOptions().tabSize)
+    const indent = '\t'
     const edits = []
     for (let line = selection.startLineNumber; line <= selection.endLineNumber; line++) {
       edits.push({ range: new monaco.Range(line, 1, line, 1), text: indent, forceMoveMarkers: true })
@@ -1141,8 +1141,7 @@ function indentLines(target: monaco.editor.IStandaloneCodeEditor): void {
     target.executeEdits('sql-indent-lines', edits)
     return
   }
-  const tabSize = target.getModel()?.getOptions().tabSize ?? 2
-  target.executeEdits('sql-indent', [{ range: selection, text: ' '.repeat(tabSize), forceMoveMarkers: true }])
+  target.executeEdits('sql-indent', [{ range: selection, text: '\t', forceMoveMarkers: true }])
 }
 
 onBeforeUnmount(() => {

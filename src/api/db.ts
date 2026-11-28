@@ -227,6 +227,22 @@ export async function cancelDbJob(jobId: string): Promise<{ cancelled: boolean }
 
 export type SparkExecutionMode = 'thrift' | 'session'
 
+let sparkRequestSequence = 0
+
+function createSparkRequestId(): string {
+  const cryptoApi = globalThis.crypto
+  if (cryptoApi?.randomUUID) return cryptoApi.randomUUID()
+  if (cryptoApi?.getRandomValues) {
+    const bytes = cryptoApi.getRandomValues(new Uint8Array(16))
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+  sparkRequestSequence += 1
+  return `spark-${Date.now().toString(36)}-${sparkRequestSequence.toString(36)}-${Math.random().toString(36).slice(2)}`
+}
+
 /** Spark SQL 查询(经网关 /api/spark/query 按执行模式路由)
  *  timeoutMs:前端侧 AbortSignal 超时 + 透传后端统一超时,默认 120s。
  *  超时后自动请求 cancelSpark 清理后端挂起的 job,避免查询无限等待占锁。 */
@@ -234,24 +250,27 @@ export async function querySpark(
   sql: string,
   writeToken?: string,
   timeoutMs = 120000,
-  executionMode: SparkExecutionMode = 'thrift'
+  executionMode: SparkExecutionMode = 'thrift',
+  schedulerPool?: string
 ): Promise<DbQueryResult> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (writeToken) headers['X-Spark-Token'] = writeToken
-  const run = (t: number) =>
+  const createRequestId = createSparkRequestId
+  let requestId = createRequestId()
+  const run = (t: number, id: string) =>
     fetch('/api/spark/query', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ sql, kind: 'sql', timeoutMs: t, executionMode }),
+      body: JSON.stringify({ sql, kind: 'sql', timeoutMs: t, executionMode, schedulerPool, requestId: id }),
       signal: AbortSignal.timeout(t)
     })
   let res: Response
   try {
-    res = await run(timeoutMs)
+    res = await run(timeoutMs, requestId)
   } catch (e) {
-    // 前端/网关超时:尝试取消后端 job,避免 collect 挂起占住 db-proxy 串行锁
+    // 前端/网关超时:按 requestId 取消对应后端查询,避免误杀其它并发查询
     try {
-      await cancelSpark(executionMode)
+      await cancelSpark(executionMode, requestId)
     } catch {
       /* 忽略取消失败 */
     }
@@ -261,15 +280,16 @@ export async function querySpark(
   // 自动重试一次 —— 第二次 session 已就绪,通常秒回;重试超时给更长(180s)
   if (res.status === 504) {
     try {
-      await cancelSpark(executionMode)
+      await cancelSpark(executionMode, requestId)
     } catch {
       /* 忽略 */
     }
+    requestId = createRequestId()
     try {
-      res = await run(Math.max(timeoutMs, 180000))
+      res = await run(Math.max(timeoutMs, 180000), requestId)
     } catch (e) {
       try {
-        await cancelSpark(executionMode)
+        await cancelSpark(executionMode, requestId)
       } catch {
         /* 忽略 */
       }
@@ -292,8 +312,8 @@ export async function querySpark(
 }
 
 /** 停止当前执行的 Spark 查询(前端"停止"按钮) */
-export async function cancelSpark(executionMode: SparkExecutionMode = 'thrift'): Promise<{ cancelled: boolean }> {
-  const res = await fetch('/api/spark/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ executionMode }) })
+export async function cancelSpark(executionMode: SparkExecutionMode = 'thrift', requestId?: string): Promise<{ cancelled: boolean }> {
+  const res = await fetch('/api/spark/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ executionMode, requestId }) })
   if (!res.ok) {
     let msg = `HTTP ${res.status}`
     try {
@@ -330,11 +350,12 @@ export async function submitSparkJob(
   sql: string,
   writeToken?: string,
   timeoutMs = 600000,
-  executionMode: SparkExecutionMode = 'thrift'
+  executionMode: SparkExecutionMode = 'thrift',
+  schedulerPool?: string
 ): Promise<{ jobId: string }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (writeToken) headers['X-Spark-Token'] = writeToken
-  const payload = { kind: 'sql', sql, timeoutMs, executionMode }
+  const payload = { kind: 'sql', sql, timeoutMs, executionMode, schedulerPool }
   const res = await fetch('/api/spark/jobs', { method: 'POST', headers, body: JSON.stringify(payload) })
   if (!res.ok) {
     let msg = `HTTP ${res.status}`
@@ -356,12 +377,13 @@ export async function submitSparkExportJob(
   db: string,
   sql: string,
   timeoutMs = 7200000,
-  executionMode: SparkExecutionMode = 'thrift'
+  executionMode: SparkExecutionMode = 'thrift',
+  schedulerPool?: string
 ): Promise<{ jobId: string }> {
   const res = await fetch('/api/spark/export/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ db, sql, timeoutMs, executionMode })
+    body: JSON.stringify({ db, sql, timeoutMs, executionMode, schedulerPool })
   })
   if (!res.ok) {
     let msg = `HTTP ${res.status}`

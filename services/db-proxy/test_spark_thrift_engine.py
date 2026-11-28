@@ -1,5 +1,6 @@
 import ast
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -123,6 +124,21 @@ class SparkThriftEngineTests(unittest.TestCase):
         args = popen.call_args.args[0]
         sql = args[args.index("-e") + 1]
         self.assertEqual(sql, "SELECT 1 LIMIT 25 -- keep this comment\n;")
+
+    def test_scheduler_pool_is_passed_at_session_start_without_changing_sql(self):
+        with patch("spark_thrift_engine.subprocess.Popen",
+                   return_value=BeelineProcess("value\n1\n")) as popen:
+            self.engine().execute_sql("SELECT 1", scheduler_pool="etl_batch")
+        args = popen.call_args.args[0]
+        self.assertEqual(args[args.index("--hiveconf") + 1],
+                         "spark.sql.thriftserver.scheduler.pool=etl_batch")
+        self.assertEqual(args[args.index("-e") + 1], "SELECT 1 LIMIT 1000\n;")
+
+    def test_invalid_scheduler_pool_is_rejected_before_process_start(self):
+        with patch("spark_thrift_engine.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "schedulerPool"):
+                self.engine().execute_sql("SELECT 1", scheduler_pool="bad pool;DROP")
+        popen.assert_not_called()
 
     def test_default_limit_marks_full_result_as_potentially_truncated(self):
         with patch("spark_thrift_engine.subprocess.Popen",
@@ -320,6 +336,58 @@ class SparkThriftEngineTests(unittest.TestCase):
         self.kill_group.assert_any_call(process.pid, signal.SIGKILL)
         self.assertTrue(process.stdout.closed)
         self.assertTrue(process.stderr.closed)
+
+    def test_late_cancel_does_not_leave_a_pending_owner_marker(self):
+        engine = self.engine()
+        with patch("spark_thrift_engine.subprocess.Popen",
+                   return_value=BeelineProcess("value\n1\n")):
+            engine.execute_sql("SELECT 1", owner_id="completed-query")
+
+        self.assertTrue(engine.cancel("completed-query"))
+        self.assertNotIn("completed-query", engine._pending_cancelled_owners)
+
+    def test_cancel_before_query_start_is_consumed_and_applied(self):
+        engine = self.engine()
+        self.assertTrue(engine.cancel("pending-query"))
+        with patch("spark_thrift_engine.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "取消|cancel"):
+                engine.execute_sql("SELECT 1", owner_id="pending-query")
+        popen.assert_not_called()
+        self.assertNotIn("pending-query", engine._pending_cancelled_owners)
+
+    def test_cancel_by_owner_only_stops_that_thrift_session(self):
+        engine = self.engine(maxConcurrentJobs=2)
+        first = BeelineProcess(blocked=True)
+        second = BeelineProcess(blocked=True)
+        errors = {"first": [], "second": []}
+
+        def run(name, owner_id):
+            try:
+                engine.execute_sql("SELECT 1", timeout_ms=5000, owner_id=owner_id)
+            except Exception as error:
+                errors[name].append(str(error))
+
+        with patch("spark_thrift_engine.subprocess.Popen", side_effect=[first, second]):
+            threads = [threading.Thread(target=run, args=("first", "query-1")),
+                       threading.Thread(target=run, args=("second", "query-2"))]
+            for thread in threads:
+                thread.start()
+            try:
+                self.assertTrue(first.started.wait(1))
+                self.assertTrue(second.started.wait(1))
+                self.assertEqual(engine.status()["activeJobs"], 2)
+                query_one = engine._active_queries["query-1"]["process"]
+                query_two = engine._active_queries["query-2"]["process"]
+                self.assertTrue(engine.cancel("query-1"))
+                self.assertTrue(query_one.terminated)
+                self.assertFalse(query_two.terminated)
+            finally:
+                second.finished.set()
+                for thread in threads:
+                    thread.join(2)
+        self.assertTrue(errors["first"])
+        self.assertFalse(errors["second"])
+        self.assertEqual(engine.status()["activeJobs"], 0)
 
     def test_secret_redaction_covers_logs_status_and_failure(self):
         engine = self.engine()
@@ -562,9 +630,13 @@ class SparkModeRoutingTests(unittest.TestCase):
 
             def __init__(self, mode):
                 self.mode, self.calls, self.cancelled = mode, [], False
+                self.execution_options = []
+                self.cancelled_owner = None
 
-            def execute_sql(self, sql, write_unlocked=False, timeout_ms=600000):
+            def execute_sql(self, sql, write_unlocked=False, timeout_ms=600000,
+                            owner_id=None, on_start=None, scheduler_pool=None):
                 self.calls.append((sql, write_unlocked, timeout_ms))
+                self.execution_options.append({"owner_id": owner_id, "scheduler_pool": scheduler_pool})
                 if sql == "bad":
                     raise RuntimeError(self.mode + " original error")
                 return {"columns": ["mode"], "rows": [{"mode": self.mode}],
@@ -580,7 +652,7 @@ class SparkModeRoutingTests(unittest.TestCase):
                     rows = [{"namespace": self.mode + "_db"}]
                 return {"columns": list(rows[0]), "rows": rows, "costMs": 1, "truncated": False}
 
-            def export_sql(self, sql, job_id, timeout_ms=7200000):
+            def export_sql(self, sql, job_id, timeout_ms=7200000, scheduler_pool=None):
                 return {"hdfsPath": "hdfs:///" + self.mode + "/" + job_id, "costMs": 1}
 
             def status(self):
@@ -592,15 +664,16 @@ class SparkModeRoutingTests(unittest.TestCase):
             def read_logs(self, offsets):
                 return {"content": self.mode, "offsets": offsets, "files": offsets}
 
-            def cancel(self):
+            def cancel(self, owner_id=None):
                 self.cancelled = True
+                self.cancelled_owner = owner_id
                 return True
 
         self.http_error = HttpError
         self.thrift, self.session = Adapter("thrift"), Adapter("session")
         self.manager = SparkJobManager({"thrift": self.thrift, "session": self.session})
         self.ns = {
-            "BaseModel": SimpleNamespace, "HTTPException": HttpError,
+            "BaseModel": SimpleNamespace, "HTTPException": HttpError, "re": re,
             "Header": lambda default=None: default,
             "app": SimpleNamespace(get=lambda path: lambda fn: fn, post=lambda path: lambda fn: fn),
             "Any": Any, "Dict": Dict, "Optional": Optional, "Tuple": Tuple,
@@ -616,7 +689,7 @@ class SparkModeRoutingTests(unittest.TestCase):
         tree.body = [node for node in tree.body if (
             isinstance(node, (ast.FunctionDef, ast.ClassDef)) and (
                 node.name.startswith(("spark_", "_spark_", "Spark"))
-                or node.name == "TtlCache"
+                or node.name in ("_validate_spark_pool", "_validate_spark_request_id", "TtlCache")
             )
         ) or (
             isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and
@@ -654,6 +727,17 @@ class SparkModeRoutingTests(unittest.TestCase):
         self.assertEqual(self.session.calls, [("SELECT 1", True, 55)])
         self.assertEqual(self.thrift.calls, [("SELECT 1", True, 55)])
 
+    def test_query_validates_pool_and_uses_request_scoped_owner(self):
+        req = self.request("SparkQueryReq", sql="SELECT 1", schedulerPool="etl.batch", requestId="q-123")
+        self.call("spark_query", req)
+        self.assertEqual(self.thrift.execution_options[-1],
+                         {"owner_id": "sync:q-123", "scheduler_pool": "etl.batch"})
+        for kwargs in ({"schedulerPool": "bad pool"},
+                       {"schedulerPool": "etl", "executionMode": "session"}):
+            with self.assertRaises(self.http_error) as caught:
+                self.call("spark_query", self.request("SparkQueryReq", sql="SELECT 1", **kwargs))
+            self.assertEqual(caught.exception.status_code, 400)
+
     def test_invalid_mode_and_pyspark_never_execute_sql(self):
         for kwargs in ({"executionMode": "unknown"}, {"kind": "pyspark", "executionMode": "session"}):
             with self.assertRaises(self.http_error) as caught:
@@ -675,9 +759,10 @@ class SparkModeRoutingTests(unittest.TestCase):
         self.assertEqual(self.call("spark_status", executionMode="session")["config"], {"mode": "session"})
         self.assertEqual(self.call("spark_stages", executionMode="session"),
                          {"stages": [{"stageId": 1, "name": "session"}]})
-        self.assertEqual(self.call("spark_cancel", self.request("SparkModeReq", executionMode="session")),
-                         {"cancelled": True})
+        self.assertEqual(self.call("spark_cancel", self.request(
+            "SparkCancelReq", executionMode="session", requestId="cancel-1")), {"cancelled": True})
         self.assertTrue(self.session.cancelled)
+        self.assertEqual(self.session.cancelled_owner, "sync:cancel-1")
         self.assertFalse(self.thrift.cancelled)
 
     def test_thrift_stages_return_empty_snapshot_without_session_access(self):
@@ -714,6 +799,17 @@ class SparkModeRoutingTests(unittest.TestCase):
             else:
                 self.assertEqual(job["result"]["hdfsPath"], "hdfs:///session/" + job_id)
         self.assertEqual(self.thrift.calls, [])
+
+    def test_async_job_persists_and_forwards_scheduler_pool(self):
+        job_id = self.call("spark_job_submit", self.request(
+            "SparkJobSubmitReq", sql="SELECT 1", schedulerPool="adhoc"))["jobId"]
+        job = self.wait_for_job(job_id)
+        self.assertEqual(job["schedulerPool"], "adhoc")
+        self.assertEqual(self.thrift.execution_options[-1]["scheduler_pool"], "adhoc")
+        with self.assertRaises(self.http_error) as caught:
+            self.call("spark_job_submit", self.request(
+                "SparkJobSubmitReq", sql="SELECT 1", executionMode="session", schedulerPool="adhoc"))
+        self.assertEqual(caught.exception.status_code, 400)
 
     def test_job_cancel_ignores_changed_request_mode(self):
         started, release = threading.Event(), threading.Event()

@@ -961,32 +961,41 @@ def get_engine() -> SparkEngine:
 class SparkJobManager:
     """异步任务管理:提交即返回 jobId,后台线程执行,状态可查询/取消。
 
-    动机:公司网关固定 60s 读超时,同步 HTTP 长请求(大查询可能跑数十分钟)
-    必然被网关掐断返回 504。异步化后提交/查询/取消都是秒级往返,永不撞超时。
-    同一引擎串行执行(引擎 _lock),多 job 排队,state 反映 queued。
+    Thrift 并发上限由引擎配置控制(默认 2);SparkSession 默认仍单任务执行。
+    超过每个引擎的活动槽位时 job 保持 queued。
     """
 
     def __init__(self, engine: Any, max_jobs: int = 200, ttl: int = 3600) -> None:
         self._engines = engine if isinstance(engine, dict) else {"thrift": engine}
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._condition = threading.Condition()
-        self._active_job_id: Optional[str] = None
+        self._active_job_ids: Dict[str, set] = {mode: set() for mode in self._engines}
         self._seq = 0
         self._max_jobs = max_jobs
         self._ttl = ttl  # 完成后保留秒数
 
+    def _concurrency_limit(self, execution_mode: str) -> int:
+        engine = self._engines[execution_mode]
+        default = 1
+        try:
+            return max(1, int(getattr(engine, "max_concurrent_jobs", default)))
+        except (TypeError, ValueError):
+            return default
+
     def submit(self, sql: str, kind: str = "sql", write_unlocked: bool = False, timeout_ms: int = 600000,
-               execution_mode: str = "thrift") -> str:
+               execution_mode: str = "thrift", scheduler_pool: Optional[str] = None) -> str:
         if execution_mode not in self._engines:
             raise ValueError("invalid Spark executionMode: %s" % execution_mode)
         if kind not in ("sql", "export"):
             raise ValueError("Spark jobs support SQL and export only")
+        if scheduler_pool and execution_mode != "thrift":
+            raise ValueError("schedulerPool is only supported for thrift executionMode")
         with self._condition:
             self._seq += 1
             job_id = "spk_%d_%04d" % (int(time.time()), self._seq)
             self._jobs[job_id] = {
                 "id": job_id, "state": "queued", "sql": sql, "kind": kind,
-                "executionMode": execution_mode,
+                "executionMode": execution_mode, "schedulerPool": scheduler_pool,
                 "write_unlocked": write_unlocked, "timeout_ms": timeout_ms,
                 "created_at": time.time(), "started_at": None, "finished_at": None,
                 "result": None, "error": None, "cancel_requested": False,
@@ -999,12 +1008,14 @@ class SparkJobManager:
             j = self._jobs.get(job_id)
             if not j:
                 return
-            while self._active_job_id is not None and j["state"] == "queued":
+            mode = j["executionMode"]
+            active_ids = self._active_job_ids[mode]
+            while len(active_ids) >= self._concurrency_limit(mode) and j["state"] == "queued":
                 self._condition.wait()
             if j["state"] != "queued":
                 return
-            self._active_job_id = job_id
-            engine = self._engines[j["executionMode"]]
+            active_ids.add(job_id)
+            engine = self._engines[mode]
             supports_job_cancellation = getattr(engine, "supports_job_cancellation", False)
             if not supports_job_cancellation:
                 j["state"] = "running"
@@ -1017,18 +1028,23 @@ class SparkJobManager:
                     j["started_at"] = time.time()
 
         try:
+            scheduler_options = {"scheduler_pool": j["schedulerPool"]} if j["schedulerPool"] else {}
             if j["kind"] == "export":
                 if getattr(engine, "supports_job_cancellation", False):
                     result = engine.export_sql(j["sql"], j["id"], j["timeout_ms"],
-                                               owner_id=job_id, on_start=mark_running)
+                                               owner_id=job_id, on_start=mark_running,
+                                               **scheduler_options)
                 else:
-                    result = engine.export_sql(j["sql"], j["id"], j["timeout_ms"])
+                    result = engine.export_sql(j["sql"], j["id"], j["timeout_ms"],
+                                               **scheduler_options)
             else:
                 if getattr(engine, "supports_job_cancellation", False):
                     result = engine.execute_sql(j["sql"], j["write_unlocked"], j["timeout_ms"],
-                                                owner_id=job_id, on_start=mark_running)
+                                                owner_id=job_id, on_start=mark_running,
+                                                **scheduler_options)
                 else:
-                    result = engine.execute_sql(j["sql"], j["write_unlocked"], j["timeout_ms"])
+                    result = engine.execute_sql(j["sql"], j["write_unlocked"], j["timeout_ms"],
+                                                **scheduler_options)
             with self._condition:
                 j["result"] = result
                 j["state"] = "cancelled" if j["cancel_requested"] else "done"
@@ -1039,8 +1055,7 @@ class SparkJobManager:
         finally:
             with self._condition:
                 j["finished_at"] = time.time()
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
+                self._active_job_ids[j["executionMode"]].discard(job_id)
                 self._condition.notify_all()
             if getattr(engine, "supports_job_cancellation", False):
                 engine.finish_job(job_id)
@@ -1053,7 +1068,8 @@ class SparkJobManager:
                 return None
             return {
                 "id": j["id"], "state": j["state"], "sql": j["sql"][:500],
-                "kind": j["kind"], "executionMode": j["executionMode"], "createdAt": j["created_at"],
+                "kind": j["kind"], "executionMode": j["executionMode"],
+                "schedulerPool": j["schedulerPool"], "createdAt": j["created_at"],
                 "startedAt": j["started_at"], "finishedAt": j["finished_at"],
                 "result": j["result"], "error": j["error"],
             }
@@ -1066,9 +1082,9 @@ class SparkJobManager:
             if not j:
                 return False
             engine = self._engines[j["executionMode"]]
+            active = job_id in self._active_job_ids.get(j["executionMode"], set())
             if j["state"] == "queued":
-                if (self._active_job_id == job_id and
-                        getattr(engine, "supports_job_cancellation", False)):
+                if (active and getattr(engine, "supports_job_cancellation", False)):
                     j["cancel_requested"] = True
                     try:
                         if not engine.cancel(job_id):
@@ -1082,7 +1098,7 @@ class SparkJobManager:
                 j["finished_at"] = time.time()
                 queued_cancelled = True
                 self._condition.notify_all()
-            elif j["state"] == "running" and self._active_job_id == job_id:
+            elif j["state"] == "running" and active:
                 j["cancel_requested"] = True
                 try:
                     if getattr(engine, "supports_job_cancellation", False):

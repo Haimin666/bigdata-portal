@@ -1,7 +1,7 @@
 """Spark SQL transport through a local Beeline process (no SparkSession)."""
 
 import csv
-from collections import deque
+from collections import OrderedDict, deque
 import os
 import re
 import select
@@ -24,6 +24,8 @@ LOG_LINE_BYTES = 4096
 MAX_CSV_FIELD_BYTES = 8 * 1024 * 1024
 READER_WAIT_SECONDS = 2
 STOP_WAIT_SECONDS = 1
+OWNER_HISTORY_TTL_SECONDS = 600
+MAX_OWNER_HISTORY = 4096
 # csv exposes only a process-wide character ceiling. Enforce UTF-8 bytes below too.
 csv.field_size_limit(MAX_CSV_FIELD_BYTES)
 _SECRET_ASSIGNMENT = re.compile(
@@ -133,54 +135,6 @@ def _mask_sql(sql: str) -> str:
     return "".join(chars)
 
 
-def _strip_comments(sql: str) -> str:
-    """Remove SQL comments while preserving quoted text and line boundaries."""
-    out = list(sql)
-    i = 0
-    while i < len(sql):
-        if sql[i] in ("'", '"', "`"):
-            quote = sql[i]
-            i += 1
-            while i < len(sql):
-                if sql[i] == "\\":
-                    i += 2
-                elif sql[i] == quote:
-                    i += 1
-                    if i < len(sql) and sql[i] == quote:
-                        i += 1
-                    else:
-                        break
-                else:
-                    i += 1
-        elif sql.startswith("--", i):
-            start = i
-            end = sql.find("\n", i)
-            i = len(sql) if end < 0 else end
-            for pos in range(start, i):
-                out[pos] = " "
-        elif sql.startswith("/*", i):
-            start = i
-            depth = 1
-            i += 2
-            while i < len(sql) and depth:
-                if sql.startswith("/*", i):
-                    depth += 1
-                    i += 2
-                elif sql.startswith("*/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            if depth:
-                raise ValueError("unterminated SQL comment")
-            for pos in range(start, i):
-                if out[pos] not in "\r\n":
-                    out[pos] = " "
-        else:
-            i += 1
-    return "".join(out)
-
-
 def _apply_row_limit(sql: str, default_limit: int, max_limit: int):
     """Add/cap the top-level SELECT limit without touching comments or literals."""
     masked = _mask_sql(sql)
@@ -261,24 +215,36 @@ def _ensure_beeline_terminator(sql: str) -> str:
     return sql.rstrip() + "\n;"
 
 
+def _normalize_scheduler_pool(value: Optional[str]) -> Optional[str]:
+    if value is None or not str(value).strip():
+        return None
+    pool = str(value).strip()
+    if len(pool) > 128 or not re.fullmatch(r"[A-Za-z0-9_.-]+", pool):
+        raise ValueError("schedulerPool must contain only letters, digits, dot, underscore or hyphen")
+    return pool
+
+
 class SparkThriftEngine:
     supports_job_cancellation = True
 
     def __init__(self, cfg: Dict[str, Any], base_dir: str) -> None:
         self.cfg = cfg
         self.base_dir = base_dir
-        self._lock = threading.Lock()
+        try:
+            self.max_concurrent_jobs = max(1, int(cfg.get("maxConcurrentJobs", 2)))
+        except (TypeError, ValueError):
+            self.max_concurrent_jobs = 2
+        self._lock = threading.BoundedSemaphore(self.max_concurrent_jobs)
         self._state_lock = threading.Lock()
+        self._startup_lock = threading.Lock()
         self._stop_lock = threading.Lock()
         self._log_lock = threading.Lock()
         self._logs = {"jvm": bytearray(), "audit": bytearray()}
         self._log_ends = {"jvm": 0, "audit": 0}
-        self._process = None
-        self._owner_id = None
-        self._pending_cancelled_owners = set()
-        self._cancel_flag = threading.Event()
+        self._active_queries = {}
+        self._pending_cancelled_owners = OrderedDict()
+        self._finished_owners = OrderedDict()
         self._state = "idle" if self.enabled else "disabled"
-        self._busy = False
         self._last_error = None
 
     @property
@@ -297,6 +263,11 @@ class SparkThriftEngine:
         return _SECRET_ASSIGNMENT.sub(r"\1\2[REDACTED]", text)
 
     def _ensure_thrift_server(self) -> None:
+        # Concurrent first queries must not launch duplicate Thrift servers.
+        with self._startup_lock:
+            self._ensure_thrift_server_locked()
+
+    def _ensure_thrift_server_locked(self) -> None:
         command = self.cfg.get("autoStartCommand")
         if not command:
             return
@@ -344,13 +315,24 @@ class SparkThriftEngine:
                 while self._logs[name] and self._logs[name][0] & 0xC0 == 0x80:
                     del self._logs[name][0]
 
+    def _refresh_state_locked(self) -> None:
+        if self._active_queries:
+            self._state = "running"
+        elif self._last_error:
+            self._state = "error"
+        else:
+            self._state = "idle" if self.enabled else "disabled"
+
     def status(self) -> Dict[str, Any]:
         with self._state_lock:
+            self._refresh_state_locked()
             result = {
                 "enabled": self.enabled,
                 "backend": "thrift",
                 "state": self._state,
-                "busy": self._busy,
+                "busy": bool(self._active_queries),
+                "activeJobs": len(self._active_queries),
+                "maxConcurrentJobs": self.max_concurrent_jobs,
                 "config": {
                     "jdbcUrl": self._redact(self.cfg.get("jdbcUrl", "jdbc:hive2://127.0.0.1:10001/default")),
                     "user": self.cfg.get("user", "root"),
@@ -403,34 +385,60 @@ class SparkThriftEngine:
             except subprocess.TimeoutExpired:
                 raise RuntimeError("Beeline process did not stop after SIGKILL") from None
 
+    def _prune_owner_history_locked(self) -> None:
+        cutoff = time.monotonic() - OWNER_HISTORY_TTL_SECONDS
+        for history in (self._pending_cancelled_owners, self._finished_owners):
+            while history:
+                _, created_at = next(iter(history.items()))
+                if created_at >= cutoff:
+                    break
+                history.popitem(last=False)
+
+    def _remember_owner_locked(self, history, key: str) -> None:
+        history.pop(key, None)
+        history[key] = time.monotonic()
+        while len(history) > MAX_OWNER_HISTORY:
+            history.popitem(last=False)
+
     def cancel(self, owner_id: Optional[str] = None) -> bool:
         with self._state_lock:
-            if owner_id is not None and (not self._busy or self._owner_id != owner_id):
-                self._pending_cancelled_owners.add(owner_id)
-                return True
-            if not self._busy:
-                return False
-            self._cancel_flag.set()
-            process = self._process
+            if owner_id is not None:
+                key = str(owner_id)
+                self._prune_owner_history_locked()
+                context = self._active_queries.get(key)
+                if context is None:
+                    if key not in self._finished_owners:
+                        self._remember_owner_locked(self._pending_cancelled_owners, key)
+                    return True
+            else:
+                if len(self._active_queries) != 1:
+                    return False
+                key, context = next(iter(self._active_queries.items()))
+            context["cancel_flag"].set()
+            process = context.get("process")
         if process is not None:
             self._terminate(process)
         return True
 
     def finish_job(self, owner_id: str) -> None:
-        """Discard a pending cancel marker if the job completed before it began."""
+        """Clear cancellation state and ignore late cancel requests for this owner."""
+        key = str(owner_id)
         with self._state_lock:
-            self._pending_cancelled_owners.discard(owner_id)
+            self._prune_owner_history_locked()
+            self._pending_cancelled_owners.pop(key, None)
+            if key not in self._active_queries:
+                self._remember_owner_locked(self._finished_owners, key)
 
     def execute_sql(self, sql: str, write_unlocked: bool = False,
                     timeout_ms: int = 600000, owner_id: Optional[str] = None,
-                    on_start=None) -> Dict[str, Any]:
+                    on_start=None, scheduler_pool: Optional[str] = None) -> Dict[str, Any]:
         # 产品契约:默认 1000 行,显式上限硬顶 500000(配置只能收紧)
         default_limit, max_limit = effective_limits(
             self.cfg.get("defaultLimit", DEFAULT_ROWS), self.cfg.get("maxLimit", MAX_ROWS)
         )
-        executable_sql = _strip_comments(sql)
-        bounded_sql, limit, may_be_truncated = _apply_row_limit(executable_sql, default_limit, max_limit)
-        result = self._execute(bounded_sql, timeout_ms, limit, owner_id, on_start)
+        scheduler_pool = _normalize_scheduler_pool(scheduler_pool)
+        bounded_sql, limit, may_be_truncated = _apply_row_limit(sql, default_limit, max_limit)
+        result = self._execute(bounded_sql, timeout_ms, limit, owner_id, on_start, scheduler_pool)
         if may_be_truncated and len(result["rows"]) >= limit:
             result["truncated"] = True
         return result
@@ -439,7 +447,8 @@ class SparkThriftEngine:
         return self.execute_sql(sql, timeout_ms=timeout_ms)
 
     def export_sql(self, sql: str, job_id: str, timeout_ms: int = 7200000,
-                   owner_id: Optional[str] = None, on_start=None) -> Dict[str, Any]:
+                   owner_id: Optional[str] = None, on_start=None,
+                   scheduler_pool: Optional[str] = None) -> Dict[str, Any]:
         masked = _mask_sql(sql).rstrip()
         if masked.endswith(";"):
             masked = masked[:-1].rstrip()
@@ -459,16 +468,18 @@ class SparkThriftEngine:
         safe_job_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(job_id))[:100]
         path = "%s/spark_export_%s_%s" % (root, safe_job_id, uuid.uuid4().hex)
         quoted_path = path.replace("\\", "\\\\").replace("'", "\\'")
-        export_query = _strip_comments(sql).strip()
+        export_query = sql.strip()
         if export_query.endswith(";"):
             export_query = export_query[:-1].rstrip()
         statement = "INSERT OVERWRITE DIRECTORY '%s' USING CSV OPTIONS (header 'true') %s" % (
             quoted_path, export_query)
-        result = self._execute(statement, timeout_ms, 0, owner_id, on_start)
+        scheduler_pool = _normalize_scheduler_pool(scheduler_pool)
+        result = self._execute(statement, timeout_ms, 0, owner_id, on_start, scheduler_pool)
         return {"hdfsPath": path, "costMs": result["costMs"]}
 
     def _execute(self, sql: str, timeout_ms: int, limit: int,
-                 owner_id: Optional[str] = None, on_start=None) -> Dict[str, Any]:
+                 owner_id: Optional[str] = None, on_start=None,
+                 scheduler_pool: Optional[str] = None) -> Dict[str, Any]:
         if not self.enabled:
             raise RuntimeError("spark engine not enabled")
         if self.cfg.get("password"):
@@ -480,17 +491,22 @@ class SparkThriftEngine:
             raise ValueError("empty sql")
         if len(sql) > int(self.cfg.get("maxSqlLen", 65536)):
             raise ValueError("sql too long")
+        scheduler_pool = _normalize_scheduler_pool(scheduler_pool)
+        execution_id = str(owner_id) if owner_id is not None else uuid.uuid4().hex
+        cancel_flag = threading.Event()
         with self._lock:
             started = time.monotonic()
             with self._state_lock:
-                self._busy = True
-                self._owner_id = owner_id
-                self._state = "running"
+                self._prune_owner_history_locked()
+                if execution_id in self._active_queries:
+                    raise ValueError("requestId is already active")
+                self._finished_owners.pop(execution_id, None)
+                if execution_id in self._pending_cancelled_owners:
+                    self._pending_cancelled_owners.pop(execution_id, None)
+                    cancel_flag.set()
+                self._active_queries[execution_id] = {"process": None, "cancel_flag": cancel_flag}
                 self._last_error = None
-                self._cancel_flag.clear()
-                if owner_id is not None and owner_id in self._pending_cancelled_owners:
-                    self._pending_cancelled_owners.discard(owner_id)
-                    self._cancel_flag.set()
+                self._refresh_state_locked()
             process = None
             readers = []
             columns = []
@@ -566,14 +582,17 @@ class SparkThriftEngine:
                 self._ensure_thrift_server()
                 if on_start:
                     on_start()
-                if self._cancel_flag.is_set():
+                if cancel_flag.is_set():
                     raise RuntimeError("查询已取消(cancelled)")
                 beeline = self.cfg.get("beelinePath") or os.path.join(
                     os.environ.get("SPARK_HOME", ""), "bin", "beeline")
                 beeline_sql = _ensure_beeline_terminator(sql)
                 args = [beeline, "-u", self.cfg.get("jdbcUrl", "jdbc:hive2://127.0.0.1:10001/default"),
-                        "-n", self.cfg.get("user", "root"), "--outputformat=csv2", "--showHeader=true",
-                        "--silent=true", "--force=false", "--color=false", "-e", beeline_sql]
+                        "-n", self.cfg.get("user", "root")]
+                if scheduler_pool:
+                    args.extend(["--hiveconf", "spark.sql.thriftserver.scheduler.pool=%s" % scheduler_pool])
+                args.extend(["--outputformat=csv2", "--showHeader=true", "--silent=true",
+                             "--force=false", "--color=false", "-e", beeline_sql])
                 env = dict(os.environ)
                 env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") +
                                             " -Ddisable.quoting.for.sv=false").strip()
@@ -585,23 +604,25 @@ class SparkThriftEngine:
                     os.set_blocking(process.stdout.fileno(), False)
                     os.set_blocking(process.stderr.fileno(), False)
                 with self._state_lock:
-                    self._process = process
+                    context = self._active_queries.get(execution_id)
+                    if context is not None:
+                        context["process"] = process
                 for target in (read_stdout, read_stderr):
                     reader = threading.Thread(target=target, daemon=True)
                     reader.start()
                     readers.append(reader)
-                if self._cancel_flag.is_set():
+                if cancel_flag.is_set():
                     self._terminate(process)
                 try:
                     exit_code = process.wait(timeout=timeout_ms / 1000 if timeout_ms > 0 else None)
                 except subprocess.TimeoutExpired:
-                    self._cancel_flag.set()
+                    cancel_flag.set()
                     self._terminate(process)
                     raise RuntimeError("查询超时(timeout)，Beeline 已停止")
                 if not _join_readers(readers, READER_WAIT_SECONDS):
                     self._terminate(process)
                     raise RuntimeError("Beeline output readers did not finish")
-                if self._cancel_flag.is_set():
+                if cancel_flag.is_set():
                     raise RuntimeError("查询已取消(cancelled)")
                 if exit_code:
                     diagnostic = _diagnostic_excerpt(
@@ -635,6 +656,7 @@ class SparkThriftEngine:
                         process.stderr.close()
                 finally:
                     with self._state_lock:
-                        self._process = None
-                        self._owner_id = None
-                        self._busy = False
+                        self._active_queries.pop(execution_id, None)
+                        if owner_id is not None:
+                            self._remember_owner_locked(self._finished_owners, execution_id)
+                        self._refresh_state_locked()

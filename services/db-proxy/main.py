@@ -2265,11 +2265,33 @@ def _spark_engine(execution_mode: str = "thrift"):
     return engine
 
 
+def _validate_spark_pool(execution_mode: str, scheduler_pool: Optional[str]) -> Optional[str]:
+    if scheduler_pool is None or not str(scheduler_pool).strip():
+        return None
+    pool = str(scheduler_pool).strip()
+    if execution_mode != "thrift":
+        raise HTTPException(status_code=400, detail="schedulerPool is only supported for thrift executionMode")
+    if len(pool) > 128 or not re.fullmatch(r"[A-Za-z0-9_.-]+", pool):
+        raise HTTPException(status_code=400, detail="schedulerPool must contain only letters, digits, dot, underscore or hyphen")
+    return pool
+
+
+def _validate_spark_request_id(request_id: Optional[str]) -> Optional[str]:
+    if request_id is None:
+        return None
+    value = str(request_id)
+    if len(value) > 128 or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value):
+        raise HTTPException(status_code=400, detail="requestId has an invalid format")
+    return value
+
+
 class SparkQueryReq(SparkModeReq):
     kind: str = "sql"
     sql: Optional[str] = None
     writeUnlocked: bool = False
     timeoutMs: int = 120000
+    schedulerPool: Optional[str] = None
+    requestId: Optional[str] = None
 
 
 class SparkJobSubmitReq(SparkModeReq):
@@ -2277,11 +2299,17 @@ class SparkJobSubmitReq(SparkModeReq):
     kind: str = "sql"
     writeUnlocked: bool = False
     timeoutMs: int = 600000  # 异步任务默认 10 分钟(大查询可传更久,不撞网关超时)
+    schedulerPool: Optional[str] = None
 
 
 class SparkExportSubmitReq(SparkModeReq):
     sql: str
     timeoutMs: int = 7200000
+    schedulerPool: Optional[str] = None
+
+
+class SparkCancelReq(SparkModeReq):
+    requestId: Optional[str] = None
 
 
 @app.post("/spark/query")
@@ -2292,12 +2320,25 @@ def spark_query(
 ) -> Dict[str, Any]:
     require_auth(x_db_token)
     engine = _spark_engine(req.executionMode)
+    sync_owner_id = None
     try:
         if req.kind != "sql":
             raise HTTPException(status_code=400, detail="Spark 仅支持 SparkSQL")
         if not req.sql:
             raise HTTPException(status_code=400, detail="sql required")
-        result = engine.execute_sql(req.sql, req.writeUnlocked, req.timeoutMs)
+        scheduler_pool = _validate_spark_pool(req.executionMode, req.schedulerPool)
+        request_id = _validate_spark_request_id(req.requestId)
+        sync_owner_id = "sync:%s" % request_id if request_id else None
+        try:
+            if req.executionMode == "thrift":
+                result = engine.execute_sql(req.sql, req.writeUnlocked, req.timeoutMs,
+                                            owner_id=sync_owner_id, scheduler_pool=scheduler_pool)
+            else:
+                result = engine.execute_sql(req.sql, req.writeUnlocked, req.timeoutMs,
+                                            owner_id=sync_owner_id)
+        finally:
+            if sync_owner_id and hasattr(engine, "finish_job"):
+                engine.finish_job(sync_owner_id)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e:
@@ -2685,8 +2726,9 @@ def spark_job_submit(
     sql = req.sql
     if not sql or not str(sql).strip():
         raise HTTPException(status_code=400, detail="sql is required")
+    scheduler_pool = _validate_spark_pool(req.executionMode, req.schedulerPool)
     job_id = SPARK_JOBS.submit(str(sql), "sql", req.writeUnlocked, req.timeoutMs,
-                               execution_mode=req.executionMode)
+                               execution_mode=req.executionMode, scheduler_pool=scheduler_pool)
     log.info("spark job submitted: %s kind=sql", job_id)
     return {"code": 0, "data": {"jobId": job_id}}
 
@@ -2702,8 +2744,9 @@ def spark_export_job_submit(
     sql = str(req.sql or "")
     if not sql.strip():
         raise HTTPException(status_code=400, detail="sql is required")
+    scheduler_pool = _validate_spark_pool(req.executionMode, req.schedulerPool)
     job_id = SPARK_JOBS.submit(sql, "export", False, req.timeoutMs,
-                               execution_mode=req.executionMode)
+                               execution_mode=req.executionMode, scheduler_pool=scheduler_pool)
     log.info("spark export job submitted: %s", job_id)
     return {"code": 0, "data": {"jobId": job_id}}
 
@@ -2733,12 +2776,14 @@ def spark_job_cancel(
 
 @app.post("/spark/cancel")
 def spark_cancel(
-    req: Optional[SparkModeReq] = None, x_db_token: Optional[str] = Header(default=None)
+    req: Optional[SparkCancelReq] = None, x_db_token: Optional[str] = Header(default=None)
 ) -> Dict[str, Any]:
-    """取消当前正在执行的 Spark SQL (手动停止或超时均走此逻辑)。"""
+    """取消指定 requestId 的同步查询；旧调用省略时只取消唯一活动查询。"""
     require_auth(x_db_token)
     engine = _spark_engine(req.executionMode if req else "thrift")
-    cancelled = engine.cancel()
+    request_id = _validate_spark_request_id(req.requestId if req else None)
+    sync_owner_id = "sync:%s" % request_id if request_id else None
+    cancelled = engine.cancel(sync_owner_id)
     return {"code": 0, "data": {"cancelled": cancelled}}
 
 

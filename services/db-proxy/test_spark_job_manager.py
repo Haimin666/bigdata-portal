@@ -69,7 +69,7 @@ class SparkJobManagerCancellationTests(unittest.TestCase):
     def wait_for_active_slot(self, manager, job_id):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if manager._active_job_id == job_id:
+            if any(job_id in active for active in manager._active_job_ids.values()):
                 return
             time.sleep(0.01)
         self.fail("job %s did not acquire the execution slot" % job_id)
@@ -115,6 +115,52 @@ class SparkJobManagerCancellationTests(unittest.TestCase):
         finally:
             thrift.release.set()
         self.wait_for_state(manager, job_id, "done")
+
+    def test_thrift_jobs_run_concurrently_up_to_engine_limit(self):
+        class ParallelEngine:
+            supports_job_cancellation = True
+            max_concurrent_jobs = 2
+
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.active = 0
+                self.maximum_active = 0
+                self.two_started = threading.Event()
+                self.release = threading.Event()
+
+            def execute_sql(self, sql, write_unlocked=False, timeout_ms=600000,
+                            owner_id=None, on_start=None):
+                with self.lock:
+                    self.active += 1
+                    self.maximum_active = max(self.maximum_active, self.active)
+                    if self.active == 2:
+                        self.two_started.set()
+                if on_start:
+                    on_start()
+                self.release.wait(2)
+                with self.lock:
+                    self.active -= 1
+                return {"rows": []}
+
+            def cancel(self, owner_id):
+                return True
+
+            def finish_job(self, owner_id):
+                pass
+
+        engine = ParallelEngine()
+        manager = SparkJobManager(engine)
+        first_id = manager.submit("first")
+        second_id = manager.submit("second")
+        third_id = manager.submit("third")
+        try:
+            self.assertTrue(engine.two_started.wait(1))
+            self.wait_for_state(manager, third_id, "queued")
+            self.assertEqual(engine.maximum_active, 2)
+        finally:
+            engine.release.set()
+        for job_id in (first_id, second_id, third_id):
+            self.wait_for_state(manager, job_id, "done")
 
     def test_session_job_cancellation_uses_original_adapter(self):
         thrift, session = SerializedEngine(), SerializedEngine()
@@ -186,7 +232,7 @@ class SparkJobManagerCancellationTests(unittest.TestCase):
 
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
-        engine = SparkThriftEngine({"enabled": True}, temp_dir.name)
+        engine = SparkThriftEngine({"enabled": True, "maxConcurrentJobs": 1}, temp_dir.name)
         manager = SparkJobManager(engine)
         process = BlockingProcess()
         sync_errors = []

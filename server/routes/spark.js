@@ -103,7 +103,10 @@ export function setupSpark(app) {
         // 写操作由门户数据权限矩阵放行;db-proxy 本身不做 SQL 写权限判断。
         const writeUnlocked = isWrite
         const timeoutMs = clampTimeoutMs(req.body?.timeoutMs, 120000, 1000, 600000)
-        const result = await sparkQuery(String(sql), { kind: 'sql', writeUnlocked, timeoutMs, executionMode: req.body?.executionMode })
+        const result = await sparkQuery(String(sql), {
+          kind: 'sql', writeUnlocked, timeoutMs, executionMode: req.body?.executionMode,
+          schedulerPool: req.body?.schedulerPool, requestId: req.body?.requestId
+        })
         res.json({ code: 0, data: result })
       } catch (e) {
         if (e?.statusCode === 403) {
@@ -156,7 +159,10 @@ export function setupSpark(app) {
         // 写操作由门户数据权限矩阵放行;db-proxy 本身不做 SQL 写权限判断。
         const writeUnlocked = isWrite
         const timeoutMs = clampTimeoutMs(req.body?.timeoutMs, 600000, 1000, 7200000)
-        const data = await sparkSubmitJob(body, { kind: 'sql', writeUnlocked, timeoutMs, executionMode: req.body?.executionMode })
+        const data = await sparkSubmitJob(body, {
+          kind: 'sql', writeUnlocked, timeoutMs, executionMode: req.body?.executionMode,
+          schedulerPool: req.body?.schedulerPool
+        })
         if (data?.jobId) {
           jobOwnership.register(req, 'spark', data.jobId, { database: String(req.body?.db || '') })
           if (req.dbQueryApiPrincipal) dbQueryApiJobs.register('spark', data.jobId, req.body?.db || '')
@@ -183,7 +189,10 @@ export function setupSpark(app) {
         }
         checkSparkAccess(req, false, req.body?.db)
         const timeoutMs = clampTimeoutMs(req.body?.timeoutMs, 7200000, 1000, 7200000)
-        const data = await sparkSubmitJob(sql, { kind: 'export', timeoutMs, executionMode: req.body?.executionMode })
+        const data = await sparkSubmitJob(sql, {
+          kind: 'export', timeoutMs, executionMode: req.body?.executionMode,
+          schedulerPool: req.body?.schedulerPool
+        })
         if (data?.jobId) {
           jobOwnership.register(req, 'spark', data.jobId, { database: String(req.body?.db || '') })
           if (req.dbQueryApiPrincipal) dbQueryApiJobs.register('spark', data.jobId, req.body?.db || '')
@@ -275,7 +284,7 @@ export function setupSpark(app) {
     // 停止当前执行的 spark 查询/代码(前端"停止"按钮;无需写 token,随时可停)
     app.post('/api/spark/cancel', async (req, res) => {
       try {
-        const data = await sparkCancel(req.body?.executionMode)
+        const data = await sparkCancel(req.body?.executionMode, req.body?.requestId)
         res.json({ code: 0, data })
       } catch (e) {
         console.error('[spark/cancel]', e instanceof Error ? e.message : e)
