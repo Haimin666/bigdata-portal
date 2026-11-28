@@ -117,7 +117,7 @@ export function setupDbConfig(app, auth) {
 
   router.delete('/datasources', async (req, res) => {
     const name = req.body?.name
-    if (typeof name !== 'string' || !name || name.length > 255 || /[\\u0000-\\u001f\\u007f]/.test(name)) {
+    if (typeof name !== 'string' || !name || name.length > 255 || /[\x00-\x1f\x7f]/.test(name)) {
       return res.status(400).json({ code: 400, msg: '数据源名称无效' })
     }
     try {

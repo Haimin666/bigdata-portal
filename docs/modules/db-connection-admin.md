@@ -2,7 +2,7 @@
 
 ## 1. 职责
 
-在“用户管理 → 数据库连接”中按 Oracle、MySQL、Doris、Impala 四个 Tab 分开展示数据源，并提供新增、编辑、删除和连接测试。页面打开并加载连接列表后，会对每个数据源启动一次只读连接检测；检测期间显示“检测中”，失败项显示红色状态和脱敏原因。关键词搜索、排序和分页均作用于当前引擎 Tab。门户浏览器只访问 Express 管理 API；门户后端使用服务端管理凭证代理到 db-proxy。数据库密码只写入 db-proxy 主机上的 `datasources.json`，列表响应只提供 `hasPassword` 状态，不回传密码。
+在“用户管理 → 数据库连接”中按 Oracle、MySQL、Doris、Impala 四个 Tab 分开展示数据源，并提供新增、编辑、删除和连接测试。首次成功加载连接清单后，会对每个数据源启动一次只读连接检测；后续手动刷新及增删改只更新连接清单，不重新检测。检测期间显示“检测中”，失败项显示红色状态和脱敏原因；后续新增或修改的连接显示“未检测”。关键词搜索、排序和分页均作用于当前引擎 Tab。门户浏览器只访问 Express 管理 API；门户后端使用服务端管理凭证代理到 db-proxy。数据库密码只写入 db-proxy 主机上的 `datasources.json`，列表响应只提供 `hasPassword` 状态，不回传密码。
 
 CSV 是一次性初始化/导入来源。初始化后 `datasources.json` 是唯一运行时事实来源；管理 API 写入后由 db-proxy 校验、原子持久化并热重载，不要求重启服务。Impala 的数据源条目可由此功能管理；根级 Impala 认证和其它 Spark、Flink 配置仍由原配置保留，关系型数据源 CRUD 不覆盖这些设置。
 
@@ -26,7 +26,7 @@ CSV 是一次性初始化/导入来源。初始化后 `datasources.json` 是唯�
 - `POST /api/db-config/datasources`：新增。
 - `PUT /api/db-config/datasources/:name`：更新；请求密码为空时保留现有密码。
 - `DELETE /api/db-config/datasources`：以 JSON body `{ "name": "..." }` 删除，配置 revision 通过 `If-Match` 传递；该形式支持名称中带路径特殊字符的旧数据源。旧的 `DELETE /datasources/:name` 路径仍保留兼容。
-- `POST /api/db-config/test`：测试表单中的临时连接，不保存配置；编辑已有连接时密码留空会复用已保存密码。页面自动检查也调用此接口；Impala 返回每个主机的探测结果，聚合 `ok` 仅在所有主机成功时为真。
+- `POST /api/db-config/test`：测试表单中的临时连接，不保存配置；编辑已有连接时密码留空会复用已保存密码。页面首次加载自动检查也调用此接口；Impala 返回每个主机的探测结果，聚合 `ok` 仅在所有主机成功时为真。
 - `POST /api/db-config/discover-owners`：使用当前表单连接探查 Oracle 账号通过 `ALL_TABLES` 可见的 owner/schema；编辑现有连接且密码留空时复用已保存密码。结果可全选或选择部分 owner 并随连接配置保存。
 - 列表返回配置 `revision`；增删改携带 revision，旧版本请求返回 409，要求刷新后再提交。
 

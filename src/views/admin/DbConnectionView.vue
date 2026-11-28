@@ -31,12 +31,37 @@ const ownerOptions = ref<string[]>([])
 const testResult = ref<DbConnectionTestResult | null>(null)
 
 type ConnectionHealth = {
-  status: 'checking' | 'healthy' | 'failed'
+  status: 'unchecked' | 'checking' | 'healthy' | 'failed'
   elapsedMs?: number
   error?: string
 }
 const connectionHealth = reactive<Record<string, ConnectionHealth>>({})
-let healthCheckRun = 0
+const healthConfigurationKeys = new Map<string, string>()
+const healthCheckVersions = new Map<string, number>()
+let listRequestRun = 0
+let initialHealthCheckStarted = false
+
+function healthConfigurationKey(connection: DbConnection): string {
+  return JSON.stringify({
+    type: connection.type,
+    host: connection.host,
+    hosts: connection.hosts || [],
+    port: connection.port,
+    user: connection.user,
+    database: connection.database || '',
+    serviceName: connection.serviceName || '',
+    owner: connection.owner || '',
+    owners: connection.owners || [],
+    charset: connection.charset || '',
+    rowLimit: connection.rowLimit || '',
+    readOnly: connection.readOnly,
+    hasPassword: connection.hasPassword
+  })
+}
+
+function bumpHealthCheckVersion(name: string) {
+  healthCheckVersions.set(name, (healthCheckVersions.get(name) || 0) + 1)
+}
 
 const form = reactive<DbConnectionPayload>({
   name: '', label: '', type: 'mysql', host: '', port: 3306, user: '', database: '',
@@ -115,30 +140,65 @@ function onSortChange({ prop, order }: { prop: string; order: 'ascending' | 'des
   currentPage.value = 1
 }
 
+function reconcileConnectionHealth(items: DbConnection[]) {
+  const activeNames = new Set(items.map((connection) => connection.name))
+  for (const name of Object.keys(connectionHealth)) {
+    if (activeNames.has(name)) continue
+    delete connectionHealth[name]
+    healthConfigurationKeys.delete(name)
+    bumpHealthCheckVersion(name)
+  }
+
+  for (const connection of items) {
+    const key = healthConfigurationKey(connection)
+    const previousKey = healthConfigurationKeys.get(connection.name)
+    if (previousKey === undefined) {
+      connectionHealth[connection.name] = { status: 'unchecked' }
+    } else if (previousKey !== key) {
+      bumpHealthCheckVersion(connection.name)
+      connectionHealth[connection.name] = { status: 'unchecked' }
+    }
+    healthConfigurationKeys.set(connection.name, key)
+  }
+}
+
+function canApplyHealthResult(connection: DbConnection, key: string, version: number): boolean {
+  const current = connections.value.find((item) => item.name === connection.name)
+  return (healthCheckVersions.get(connection.name) || 0) === version
+    && !!current
+    && healthConfigurationKey(current) === key
+}
+
 async function refresh() {
-  const runId = ++healthCheckRun
+  const runId = ++listRequestRun
   loading.value = true
   loadError.value = ''
   try {
     const result = await listDbConnections()
-    if (runId !== healthCheckRun) return
+    if (runId !== listRequestRun) return
     connections.value = result.datasources
     revision.value = result.revision
-    for (const name of Object.keys(connectionHealth)) delete connectionHealth[name]
-    for (const connection of result.datasources) connectionHealth[connection.name] = { status: 'checking' }
-    void checkConnectionHealth(result.datasources, runId)
+    reconcileConnectionHealth(result.datasources)
+
+    if (!initialHealthCheckStarted) {
+      initialHealthCheckStarted = true
+      for (const connection of result.datasources) connectionHealth[connection.name] = { status: 'checking' }
+      void checkConnectionHealth([...result.datasources])
+    }
   } catch (error) {
-    if (runId !== healthCheckRun) return
+    if (runId !== listRequestRun) return
     loadError.value = error instanceof Error ? error.message : String(error)
     ElMessage.error(`加载数据库连接失败：${loadError.value}`)
   } finally {
-    if (runId === healthCheckRun) loading.value = false
+    if (runId === listRequestRun) loading.value = false
   }
 }
 
-async function checkConnectionHealth(items: DbConnection[], runId: number) {
+async function checkConnectionHealth(items: DbConnection[]) {
   for (const connection of items) {
-    if (runId !== healthCheckRun) return
+    const key = healthConfigurationKey(connection)
+    const version = healthCheckVersions.get(connection.name) || 0
+    if (!canApplyHealthResult(connection, key, version)) continue
     try {
       const result = await testDbConnection({
         name: connection.name,
@@ -157,7 +217,7 @@ async function checkConnectionHealth(items: DbConnection[], runId: number) {
         readOnly: connection.readOnly,
         password: ''
       })
-      if (runId !== healthCheckRun) return
+      if (!canApplyHealthResult(connection, key, version)) continue
       const failedHosts = result.results?.filter((item) => !item.ok)
         .map((item) => `${item.host}:${item.port} ${item.error || '连接失败'}`).join('；')
       connectionHealth[connection.name] = {
@@ -166,7 +226,7 @@ async function checkConnectionHealth(items: DbConnection[], runId: number) {
         error: result.ok ? undefined : [result.error, failedHosts].filter(Boolean).join('；') || '连接测试失败'
       }
     } catch (error) {
-      if (runId !== healthCheckRun) return
+      if (!canApplyHealthResult(connection, key, version)) continue
       connectionHealth[connection.name] = {
         status: 'failed',
         elapsedMs: 0,
@@ -257,12 +317,18 @@ async function save() {
   const invalid = validate(false)
   if (invalid) return ElMessage.warning(invalid)
   saving.value = true
+  const editing = isEditing.value
+  const savedName = form.name
   try {
     const savedType = form.type
-    if (isEditing.value) await updateDbConnection(form.name, payload())
+    if (editing) await updateDbConnection(form.name, payload())
     else await createDbConnection(payload())
+    if (editing) {
+      bumpHealthCheckVersion(savedName)
+      connectionHealth[savedName] = { status: 'unchecked' }
+    }
     activeType.value = savedType
-    ElMessage.success(isEditing.value ? '数据库连接已更新' : '数据库连接已创建')
+    ElMessage.success(editing ? '数据库连接已更新' : '数据库连接已创建')
     dialogVisible.value = false
     await refresh()
   } catch (error) {
@@ -287,6 +353,10 @@ async function remove(connection: DbConnection) {
   }
   try {
     await deleteDbConnection(connection.name, revision.value)
+    bumpHealthCheckVersion(connection.name)
+    delete connectionHealth[connection.name]
+    healthConfigurationKeys.delete(connection.name)
+    connections.value = connections.value.filter((item) => item.name !== connection.name)
     ElMessage.success('数据库连接已删除')
     await refresh()
   } catch (error) {
@@ -408,6 +478,7 @@ onMounted(refresh)
                 <el-tag size="small" type="danger">失败</el-tag>
               </el-tooltip>
               <el-tag v-else-if="connectionHealth[row.name]?.status === 'healthy'" size="small" type="success">正常</el-tag>
+              <el-tag v-else-if="connectionHealth[row.name]?.status === 'unchecked'" size="small" type="info">未检测</el-tag>
               <el-tag v-else size="small" type="info">检测中</el-tag>
               <div v-if="connectionHealth[row.name]?.elapsedMs !== undefined" class="health-elapsed">{{ connectionHealth[row.name]?.elapsedMs }} ms</div>
             </template>
