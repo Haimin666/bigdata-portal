@@ -67,6 +67,7 @@ Spark/Flink 常规权限继续使用各自规则；Spark 可选 `writeDbs: strin
 
 - `GET /api/db-perms` → `{ code: 0, data: { userRules, roleRules } }`
 - `PUT /api/db-perms` body `{ userRules, roleRules }` → 全量覆盖保存（原子写：`.tmp` + `renameSync`，文件 `0600`；每条规则校验 `{user|role: 非空字符串}` + `dbs`(v1,字符串数组) 或 `engineRules`(v2,数组且每条 db 非空) 之一，非法 400。2026-08 修复:v2 规则曾被 v1 校验误拒导致保存失败）
+- 权限规则编辑器的数据库选项通过管理员专用 `GET /api/db-config/datasources` 加载，使用完整受管理数据源清单；`GET /api/db/acl` 按当前调用者权限过滤，供查询工作台等运行时选择，不用作管理员配置数据源权限的选项来源。连接清单加载失败时应显示错误，不能伪装成“无匹配数据”。
 
 ## 前端
 
@@ -75,6 +76,7 @@ Spark/Flink 常规权限继续使用各自规则；Spark 可选 `writeDbs: strin
   - 两个 tab：用户规则 / 角色规则
   - **角色规则表预设角色全量展示**（2026-08）：未配置的角色也列出（带「未配置」标记），点编辑即创建；已配置但不在预设中的自定义角色追加在后
   - 规则编辑：`DbRuleEditor`（引擎/库/表/读写 + Spark 读写库范围 + Flink；库支持「所有库」`*`）；虚拟角色 `db-query-api` 固定可选
+  - 数据源选项通过管理员专用 `GET /api/db-config/datasources` 读取；`/api/db/acl` 按当前身份筛选，仅用于运行时查询，不作为权限配置候选清单。连接清单请求失败时在页面显示具体错误，避免空列表被误认为没有匹配数据。
   - 头部「默认拒绝」开关（defaultDeny，开启需确认）；顶部说明匹配顺序与当前模式
 
 ## 文档与代码冲突

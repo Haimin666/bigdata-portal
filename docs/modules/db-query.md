@@ -152,12 +152,14 @@
 - 与数据同步 `syncApiToken` 分离，调用方通过 `X-API-Token` 访问门户网关；不向浏览器配置接口回显，不转发给 db-proxy；未配置时保持 Cookie 登录方式。
 - token 专用主体允许 Impala、MySQL、Oracle 与 Spark 查询路由，库权限由 `db-permissions` 矩阵的 `db-query-api` 虚拟角色授权。Impala/MySQL/Oracle 限制为单条只读 SQL；Doris、Flink、脚本管理及权限管理接口拒绝 token。
 - 外部调用先用 `GET /api/db/acl` 获取已授权数据源；再用 `POST /api/dbquery/query` 同步查询 MySQL/Oracle，或 `POST /api/db/jobs` 异步查询 Impala/MySQL/Oracle。异步任务通过 `GET /api/db/jobs/:id` 轮询、`POST /api/db/jobs/:id/cancel` 取消；所有请求带 `X-API-Token`，提交体使用 `{ "db": "数据源名", "sql": "只读 SQL" }`。
+- 本地 Impala 与 Oracle 查询 skill 共用 `DB_QUERY_API_TOKEN`。Oracle skill 优先读取环境变量，否则读取 `~/.Codex/skills/impala-sql-query/config.local.json` 中的 `DB_QUERY_API_TOKEN` 与 `BIGDATA_PORTAL_URL`；该文件须为 owner-only（`0600`），不得将 token 复制到 Oracle skill、脚本、命令行参数或日志。
 - Impala 查询可按角色规则限制到表；表目录/字段/DDL/整库 Schema 元数据接口仅在该库配置整库读取时开放，避免表级规则下泄露其他表名和结构。
 - Spark token 仅允许 Spark SQL；读取按只读语句白名单执行。虚拟角色中的 Spark `writeDbs` 配置写库名单，仅允许 `INSERT INTO` / `INSERT OVERWRITE` 写入名单内库；写请求须提供 `db`，且 SQL 中目标库必须显式限定并与 `db` 一致。`CREATE`、`DROP`、`ALTER`、`USE`、多语句等拒绝。Spark API 请求支持 `schedulerPool`（Thrift 模式）；外部调用提交示例：`POST /api/spark/jobs`，请求体 `{ "db": "数据源名", "executionMode": "thrift", "schedulerPool": "pool1", "sql": "SELECT ..." }`，使用 `GET /api/spark/jobs/:id` 轮询，任务可并行运行至 `spark.maxConcurrentJobs` 上限。同步 `POST /api/spark/query` 也可带该字段。
 - API 主体不映射为 admin/dev/viewer 用户，使用权限矩阵中的虚拟角色 `db-query-api` 控制库权限；未配置该角色规则时数据库访问默认拒绝。网关仍硬限制路由和 SQL 能力；权限失败 fail-closed。异步查询通过 `POST /api/db/jobs` 或 `POST /api/spark/jobs` 提交，状态/取消只允许访问由该 API 主体提交并登记的任务；MySQL/Oracle 同步查询仍可用 `POST /api/dbquery/query`。Spark `schedulerPool` 仅选择已配置的 Thrift Fair Scheduler 会话池，且每个 job 独立建连后再执行池设置与 SQL。
 - Token 设置仅影响门户服务端 `config.local.json` / 环境变量；请求头仅使用 HTTPS。服务端日志不得记录 token 原文。
 
 配置项仅保留服务端密钥 `dbQueryApiToken`；Impala/MySQL/Oracle 的库读权限通过用户管理 → 数据权限中的 `db-query-api` 虚拟角色 `engineRules` 配置，Spark 读写权限同样在该角色下配置，Spark 写库范围使用 `writeDbs`。
+- Oracle 查询 skill 位于 `.agents/skills/oracle-query/SKILL.md`，通过 `POST /api/dbquery/query` 查询，沿用与 Impala 相同的 `X-API-Token` 全局密钥；密钥只从环境变量/安全凭据来源读取，不写入 skill。`db` 使用稳定数据源名称，Oracle 权限仍由 `db-query-api` 虚拟角色配置。
 
 ## 7. 已知限制
 

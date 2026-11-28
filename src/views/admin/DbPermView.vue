@@ -2,7 +2,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Delete, EditPen } from '@element-plus/icons-vue'
-import { getDbPerms, saveDbPerms, listDataSources, type DbUserRule, type DbRoleRule } from '@/api/db'
+import { getDbPerms, saveDbPerms, type DbUserRule, type DbRoleRule } from '@/api/db'
+import { listDbConnections } from '@/api/db-connections'
 import { userApi, type RolesDef } from '@/api/auth'
 import DbRuleEditor, { type DbRuleV2 } from './DbRuleEditor.vue'
 import TableToolbar from '@/components/TableToolbar.vue'
@@ -23,6 +24,7 @@ const defaultDeny = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const loadFailed = ref(false)
+const datasourceLoadError = ref('')
 const tableDensity = ref<'large' | 'default' | 'small'>('small')
 const DB_QUERY_API_ROLE = 'db-query-api'
 
@@ -30,15 +32,19 @@ const DB_QUERY_API_ROLE = 'db-query-api'
 async function load() {
   loading.value = true
   loadFailed.value = false
+  datasourceLoadError.value = ''
   try {
     const [perms, sources] = await Promise.all([
       getDbPerms(),
-      listDataSources().catch(() => [])
+      listDbConnections().catch((error) => {
+        datasourceLoadError.value = error instanceof Error ? error.message : String(error)
+        return null
+      })
     ])
     userRules.value = perms.userRules
     roleRules.value = perms.roleRules
     defaultDeny.value = perms.defaultDeny === true
-    dbOptions.value = sources.map((s) => s.name).filter(Boolean)
+    dbOptions.value = (sources?.datasources || []).map((source) => source.name).filter(Boolean)
     await loadUsersAndRoles()
   } catch (e) {
     loadFailed.value = true
@@ -249,6 +255,9 @@ function subjectOf(rule: DbUserRule | DbRoleRule): string {
     </el-alert>
     <el-alert v-if="loadFailed" type="error" :closable="false" show-icon class="hint">
       权限规则加载失败,请确认网关服务可用后重试。
+    </el-alert>
+    <el-alert v-if="datasourceLoadError" type="error" :closable="false" show-icon class="hint">
+      数据库连接列表加载失败，权限规则中的数据库选项不可用：{{ datasourceLoadError }}
     </el-alert>
 
     <el-tabs v-model="activeTab" class="perm-tabs">

@@ -7,7 +7,8 @@ import { menus } from '@/config/menu'
 import DbPermView from './DbPermView.vue'
 import DbConnectionView from './DbConnectionView.vue'
 import DbRuleEditor, { type DbRuleV2 } from './DbRuleEditor.vue'
-import { getDbPerms, saveDbPerms, listDataSources, type DbUserRule, type DbRoleRule } from '@/api/db'
+import { getDbPerms, saveDbPerms, type DbUserRule, type DbRoleRule } from '@/api/db'
+import { listDbConnections } from '@/api/db-connections'
 import TableToolbar from '@/components/TableToolbar.vue'
 import StateView from '@/components/StateView.vue'
 
@@ -57,12 +58,19 @@ async function load() {
 /** 并行加载数据权限矩阵(用户规则 + 角色规则 + 可选库列表) */
 async function loadPerms() {
   try {
-    const [perms, sources] = await Promise.all([getDbPerms(), listDataSources().catch(() => [])])
+    const [perms, sources] = await Promise.all([
+      getDbPerms(),
+      listDbConnections().catch((error) => {
+        dbOptions.value = []
+        ElMessage.error(`加载数据库连接列表失败：${error instanceof Error ? error.message : error}`)
+        return null
+      })
+    ])
     userRules.value = perms.userRules
     roleRules.value = perms.roleRules
-    dbOptions.value = sources.map((s) => s.name).filter(Boolean)
+    dbOptions.value = (sources?.datasources || []).map((source) => source.name).filter(Boolean)
   } catch {
-    /* 权限矩阵/数据源不可用不影响用户管理 */
+    /* 权限矩阵不可用不影响用户管理 */
   }
 }
 
