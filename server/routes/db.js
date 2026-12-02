@@ -7,7 +7,7 @@ import { isSparkWriteSql, extractTables } from '../utils/sql-write-detect.js'
 import { isDbQueryApiReadSql } from '../utils/db-query-api-policy.js'
 import { dbQueryApiJobs } from '../db-query-api-jobs.js'
 import { dbEngine, refreshEngineMap, ensureEngineMap } from '../engine-map.js'
-import { loadPerms, savePerms, checkDbAccess, allowedDbsFor, apiTokenAllowsDatabase, isAdmin } from '../db-permissions.js'
+import { loadPerms, savePerms, checkDbAccess, allowedDbsFor, isAdmin } from '../db-permissions.js'
 import { clampTimeoutMs } from '../utils/timeout.js'
 import { createUpstreamError, sendUpstreamError } from '../utils/upstream-error.js'
 import { jobOwnership } from '../utils/job-ownership.js'
@@ -49,9 +49,10 @@ function isWhitelistedDbProxyRequest(pathname, method) {
 }
 
 export function setupDb(app, auth) {
-  // ── 数据权限矩阵:GET /api/db/{owners,tables,fields,ddl,schema} 带 db 参数时按用户/角色校验 ──
+  // ── 登录用户数据权限矩阵:GET /api/db/{owners,tables,fields,ddl,schema} 带 db 参数时校验 ──
+  // API Token 的元数据访问由 auth-gate 精确路由白名单控制,不使用数据权限矩阵。
   // 路径判断统一用 normalizedPath(百分号编码/反斜杠/大小写变体一律归一)。
-  // 配置了表级白名单的规则:owner/schema/整库表枚举接口直接拒绝;
+  // 配置了表级白名单的登录用户:owner/schema/整库表枚举接口直接拒绝;
   // fields/ddl 带 table 时按该表校验,无 table 时按整库(无表白名单不受影响)。
   app.use('/api/db', async (req, res, next) => {
     if (req.method !== 'GET') return next()
@@ -59,6 +60,8 @@ export function setupDb(app, auth) {
     if (pathname == null) return res.status(400).json({ code: 400, msg: '非法请求路径' })
     const meta = pathname.match(/^\/(owners|tables|fields|ddl|schema)$/)
     if (!meta || !req.query.db) return next()
+    // Token metadata access is controlled by the auth gate's exact route allowlist.
+    if (req.dbQueryApiPrincipal) return next()
     try {
       const dbName = String(req.query.db)
       let engine = dbEngine(dbName)
@@ -68,8 +71,8 @@ export function setupDb(app, auth) {
       }
       const kind = meta[1]
       const tableName = req.query.table == null ? '' : String(req.query.table)
-      // API Token 的元数据接口一律要求整库读取(保持既有语义)
-      const opts = { engine, requireWholeDatabase: !!req.dbQueryApiPrincipal }
+      // 登录用户配置表级白名单时，整库元数据接口须具备整库读取权限。
+      const opts = { engine, requireWholeDatabase: false }
       if (kind === 'owners' || kind === 'tables' || kind === 'schema') {
         opts.requireWholeDatabase = true
       } else if (!opts.requireWholeDatabase && tableName) {
@@ -85,8 +88,8 @@ export function setupDb(app, auth) {
     }
   })
 
-  // 数据源列表(/acl)按用户权限过滤:admin / 无规则 → 全量;有规则 → 仅展示开放的库
-  // (库下拉/表目录“不同用户看到不同库”由此接口承载;db-proxy 无用户概念)
+  // 门户登录用户的数据源列表(/acl)按权限过滤；API Token 返回全部已配置数据源。
+  // db-proxy 无门户用户概念，用户矩阵过滤由网关负责。
   app.get('/api/db/acl', async (req, res) => {
     if (!config.dbProxyUrl) {
       return res.status(503).json({ code: 503, msg: 'db-proxy not configured (DB_PROXY_URL empty)' })
@@ -103,11 +106,7 @@ export function setupDb(app, auth) {
       // 刷新库→引擎映射(引擎级规则校验用)
       refreshEngineMap(datasources)
       if (req.dbQueryApiPrincipal) {
-        const perms = loadPerms()
-        data.datasources = datasources.filter((d) =>
-          d && apiTokenAllowsDatabase(perms, String(d.type || '').toLowerCase(), String(d.name || ''))
-        )
-        data.allowedDbs = data.datasources.map((d) => String(d.name))
+        data.allowedDbs = datasources.map((d) => String(d?.name || '')).filter(Boolean)
         return res.json({ code: 0, data })
       }
       const user = req?.user || {}
@@ -129,8 +128,8 @@ export function setupDb(app, auth) {
     }
   })
 
-  // 数据源名列表(/dbs)在网关侧代理并按权限过滤,避免绕过 /acl 的全量数据源名泄露。
-  // db-proxy 只返回名字,过滤依赖权限矩阵:普通用户按 allowedDbsFor,API Token 按库+引擎规则。
+  // 数据源名列表(/dbs)在网关侧代理并按调用者范围处理。
+  // 门户登录用户按权限矩阵过滤；数据库查询 API Token 返回全部已配置数据源名。
   app.get('/api/db/dbs', async (req, res) => {
     if (!config.dbProxyUrl) {
       return res.status(503).json({ code: 503, msg: 'db-proxy not configured (DB_PROXY_URL empty)' })
@@ -143,11 +142,7 @@ export function setupDb(app, auth) {
       const body = await r.json().catch(() => ({}))
       if (!r.ok) throw createUpstreamError(r.status, body, '/dbs')
       let names = Array.isArray(body.data) ? body.data.map((name) => String(name)) : []
-      if (req.dbQueryApiPrincipal) {
-        await ensureEngineMap()
-        const perms = loadPerms()
-        names = names.filter((name) => apiTokenAllowsDatabase(perms, dbEngine(name) || '', name))
-      } else if (!isAdmin(req)) {
+      if (!req.dbQueryApiPrincipal && !isAdmin(req)) {
         const perms = loadPerms()
         const username = req.user?.username ?? req.user?.user ?? req.user?.name ?? ''
         const roles = Array.isArray(req.user?.roles) ? req.user.roles : req.user?.role ? [req.user.role] : []
@@ -164,7 +159,7 @@ export function setupDb(app, auth) {
     }
   })
 
-  // 跨库表搜索(mysql information_schema / oracle all_tables;db-proxy 按权限隔离的数据源查询 + 30s TTL 缓存)
+  // 跨库表搜索(mysql information_schema / oracle all_tables;db-proxy 在已配置数据源范围内扫描 + 30s TTL 缓存)
   app.get('/api/db/search/tables', async (req, res) => {
     if (!config.dbProxyUrl) {
       return res.status(503).json({ code: 503, msg: 'db-proxy not configured (DB_PROXY_URL empty)' })
@@ -181,7 +176,7 @@ export function setupDb(app, auth) {
       const body = await r.json().catch(() => ({}))
       if (!r.ok) throw createUpstreamError(r.status, body, '/search/tables')
       let hits = Array.isArray(body.data) ? body.data : []
-      if (req.user?.role !== 'admin') {
+      if (!req.dbQueryApiPrincipal && req.user?.role !== 'admin') {
         const perms = loadPerms()
         const username = req.user?.username || ''
         const roles = req.user?.role ? [req.user.role] : []
@@ -249,10 +244,10 @@ export function setupDb(app, auth) {
       await ensureEngineMap()
       engine = dbEngine(dbName)
     }
-    if (req.dbQueryApiPrincipal && (!['impala', 'mysql', 'oracle'].includes(engine) || !isDbQueryApiReadSql(sql))) {
-      return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许配置数据源上的 Impala、MySQL、Oracle 单条只读 SQL' })
+    if (req.dbQueryApiPrincipal && (!['impala', 'mysql', 'oracle', 'doris'].includes(engine) || !isDbQueryApiReadSql(sql))) {
+      return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许配置数据源上的关系库或 Impala 单条只读 SQL' })
     }
-    // 数据权限矩阵 v2:按 引擎+库+读写+表 校验
+    // 登录用户的数据权限矩阵按引擎、库、读写和表校验；Token 由上方 SQL 形状规则校验。
     try {
       checkDbAccess(req, dbName, {
         engine,
@@ -314,10 +309,10 @@ export function setupDb(app, auth) {
       await ensureEngineMap()
       engine = dbEngine(dbName)
     }
-    if (req.dbQueryApiPrincipal && (engine !== 'impala' || !isDbQueryApiReadSql(sql))) {
-      return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许配置数据源上的 Impala 只读 SQL' })
+    if (req.dbQueryApiPrincipal && (!['impala', 'mysql', 'oracle', 'doris'].includes(engine) || !isDbQueryApiReadSql(sql))) {
+      return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许配置数据源上的关系库或 Impala 单条只读 SQL' })
     }
-    // 数据权限矩阵:按用户/角色校验库访问权(explain 为只读计划,仍需库级授权 + 表级规则)
+    // EXPLAIN 对登录用户按库与表权限校验；Token 由单条只读 SQL 规则控制。
     try {
       checkDbAccess(req, dbName, {
         engine,

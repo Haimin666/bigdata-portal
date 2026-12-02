@@ -34,8 +34,8 @@ SQL
 
 ## Permission and error handling
 
-- The `db-query-api` virtual role must include an Oracle `engineRules` entry for the datasource with `read: true` and `write: false`. `tables: null` allows all tables in that datasource; an array limits access to listed tables.
+- Database query API Tokens bypass the portal user/role database permission matrix; no `db-query-api` virtual role rule is needed. The datasource must be configured in db-proxy. Its `allowedDbs` field is only a legacy `/acl` response field, not an enforced query allowlist; Oracle owner/schema access remains governed by the configured datasource and Oracle account.
 - `401 未登录或会话已过期` means the configured shared API token was not recognized by the portal. Stop and report that the local Impala token and production portal token need to be aligned; creating this skill does not configure the production server token.
-- `403` after authentication usually means the virtual role does not authorize that datasource/table or the request is outside the token's read-only API scope.
+- `403` after authentication means the request is outside the API route/SQL shape or datasource scope. This Oracle endpoint accepts only a configured MySQL/Oracle datasource and one read-only SQL statement.
 - The synchronous endpoint accepts only MySQL/Oracle and a single read-only SQL statement. Impala uses the asynchronous database jobs API; do not change Oracle requests to that route.
 - Do not retry a failed query by changing credentials, switching datasources, removing owner qualification, or broadening permissions without user direction. Report the specific error and the configuration needed.

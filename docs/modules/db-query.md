@@ -75,7 +75,7 @@
 - **Spark 引擎接口**:工作台将 SparkSQL 与 SparkSession 作为两个独立引擎选项。SparkSQL 固定使用 `executionMode=thrift`，SparkSession 固定使用 `executionMode=session`；底层 API 仍共用 `/api/spark/*` 与 db-proxy `/spark/*`，覆盖查询、异步任务、状态/取消、日志/Stage、Schema 补全和 HDFS 导出。SparkSQL 的同步查询、异步查询与导出请求可传 `schedulerPool`，db-proxy 在各自 Beeline/JDBC 会话启动时传入 `--hiveconf spark.sql.thriftserver.scheduler.pool=<pool>`，再运行原 SQL；资源池名须匹配 Thrift Server 的 Fair Scheduler 配置，且只允许字母、数字、点、下划线和连字符。`spark.maxConcurrentJobs` 控制所有 Thrift 会话的并发数（默认 2）；未指定时 SparkSession job 仍串行。同步查询使用 `requestId` 做请求级取消；旧调用省略模式时兼容默认 `thrift`。两引擎保持相同门户访问/写权限检查和响应结构；失败后不自动切到另一引擎。SparkSession 是历史 YARN client PySpark `SparkSession`，工作台只执行 SQL，不提供 PySpark 代码执行。
 - **Spark 编辑器补全**:库前缀表名与 `库.表.` 后的字段补全使用所选执行模式的 `/spark/schema/tables` 与 `/spark/schema/fields`;只在对应前缀上下文按需请求并按模式缓存,不预取整个 metastore。无匹配 Spark 前缀时仍使用本地关键字、函数和文中词候选,不请求关系库 `/schema`。
 
-- **权限边界**:数据库查询模块的用户/角色/库权限只在门户网关执行;前端仅按网关下发结果展示并处理 403,db-proxy 不承担门户用户权限判断。`GET /api/db/owners` 与表清单一样必须有整库访问权限，禁止作为绕过 db-permissions 的 schema 枚举入口。
+- **权限边界**:用户/角色数据权限矩阵只校验门户登录用户；API Token 使用独立查询路由白名单与 SQL 形状规则并绕过该矩阵。前端只按网关下发结果展示并处理 403，db-proxy 不承担门户用户权限判断。登录用户的 `/api/db/owners` 与表清单须具备整库访问权限；Token 的元数据访问限于专用白名单接口。
 - **网关路径归一化(2026-11,安全)**:`/api/db/*` 上所有基于路径的判断统一走 `normalizedPath(req)`(`decodeURIComponent` 反复解码至稳定 → `\\` 归一 `/` → 小写;解码失败 400)。透传层从「黑名单」改为**显式白名单**(`GET acl/health/dbs/owners/tables/fields/ddl/schema/search/tables`、`POST explain`、`GET jobs/:id`、`POST jobs/:id/cancel`),且要求归一化路径与原始路径一致 —— 百分号编码/双重编码/反斜杠变体一律 403。修复前 `/api/db/%73park/jobs`、`/%74ables?db=` 可绕过 Spark/Flink 写权限闸门与元数据权限中间件(Express 不解码、下游 uvicorn 会 unquote)。
 - **写 SQL 检测(2026-11,安全)**:`server/utils/sql-write-detect.js` 的掩码改为**引号/注释感知**(单引号含 `''`/`\\'`、双引号、反引号、`--`、`#`、`/* */`);修复 `SELECT '--' INTO OUTFILE ...`、`SELECT '--', LOAD_FILE(...)` 被判为只读的绕过。`extractTables` 无法可靠识别表引用时返回 `null`,权限矩阵对「配了 tables 白名单」的规则 **fail-closed 403**(此前返回 `[]` 会直接跳过表级校验)。
 - **异步任务归属(2026-11)**:网关维护 `jobId -> {owner, engine, expiresAt}` 内存表(TTL 2h/上限 5000,`server/utils/job-ownership.js`),`/api/db/jobs/:id`、`/api/spark/jobs/:id`、`/api/flink/async/:id`、`/api/flink/prejob/jobs/:id` 及其 cancel/stop/logs 均校验提交者;admin 放行,非本人/未知/过期一律 403。db-proxy 侧 jobId 同时改为随机 UUID(`dbj_<uuid hex>`),不再可预测。
@@ -130,8 +130,8 @@
 - MySQL、Oracle、Doris 可在门户「用户管理 → 数据库连接」中维护；更新由 db-proxy 校验、原子写入 `datasources.json` 并立即热重载。CSV 仅用于显式的一次性初始化/迁移，`start`、`restart` 与 `check-datasources` 不自动导入。CSV 用独立的 `数据库名称列表`、`数据库ID列表` 两列；连接串只使用数据库名称，ID 不拼入库名。`datasource` 行定义显式连接项，`inventory` 行的分号分隔库清单也会逐库生成连接项；同名时显式 `datasource` 行优先，inventory 用来补齐未显式配置的库。`credential_profile` 行提供默认/例外账号。管理界面维护的 Oracle 数据源必须明确填写 `Oracle服务名`；CSV inventory 行若服务名为空，沿用导入维护约定回退到 schema 名。CSV 的 Doris 类型同步为运行时 `type: "mysql"`.
 - 配置编辑只改变 `datasources` 中受支持的 MySQL/Oracle/Doris 条目；Impala 与 JSON 根级的全局、Spark、Flink、AI、数据同步等配置保持原值。密码不在读取接口回传；编辑时留空保留原密码。管理界面中的 Oracle 服务名需明确填写；CSV inventory 的空服务名按维护约定回退到 schema 名。
 - `bi_hosts_databases.csv` 是一次性初始化/迁移来源；`sync_datasources.py` 仍可手动运行，或通过 `manage.sh import-csv` 显式调用。`start`、`restart`、`check-datasources` 不自动同步 CSV。CSV 的两列库名/库 ID 分开；连接串仅用库名；导入保留根级配置与非 CSV 引擎。Doris 使用 `type: "mysql"`、`sourceType: "doris"`。
-- `allowedDbs` 仅为 db-proxy `/acl` 的旧版回显字段；网关按 `db-permissions` 规则过滤列表并校验查询，无匹配规则时由 `defaultDeny` 决定是否放行
-- Impala 数据源设置 `readOnly: true` 时由 db-proxy 二次拒绝写语句
+- `allowedDbs` 仅为 db-proxy `/acl` 的旧版回显字段，本身不限制 `/dbs` 或查询；网关对普通登录用户另按 `db-permissions` 规则过滤列表并校验查询。
+- db-proxy 当前仅对 Impala 查询显式执行数据源 `readOnly: true` 的写拦截；其他引擎不能依赖此字段作为通用写保护。
 - `manage.sh check-datasources` 从当前 JSON 并发检查所有 MySQL/Doris/Impala/Oracle 数据源：MySQL/Doris/Impala 执行 `SELECT 1`，Oracle 执行 `SELECT 1 FROM dual`；默认并发 5、每个探测超时 5 秒，仅失败项输出脱敏错误详情，有失败时返回非零状态。通过 `DB_PROXY_CHECK_WORKERS` / `DB_PROXY_CHECK_TIMEOUT` 调整限制，`--verbose` 显示通过项。Doris 使用 MySQL 协议探测；`sourceType: "doris"` 元数据让报告区分 Doris 与 MySQL
 
 - 数据源删除前由门户检查数据权限矩阵引用；仍被用户/角色规则引用时拒绝删除。名称创建后不可编辑，数据源类型也不可切换，避免权限与脚本引用失效。
@@ -150,16 +150,14 @@
 ## 6. 外部 API Token（网关侧）
 
 - 与数据同步 `syncApiToken` 分离，调用方通过 `X-API-Token` 访问门户网关；不向浏览器配置接口回显，不转发给 db-proxy；未配置时保持 Cookie 登录方式。
-- token 专用主体允许 Impala、MySQL、Oracle 与 Spark 查询路由，库权限由 `db-permissions` 矩阵的 `db-query-api` 虚拟角色授权。Impala/MySQL/Oracle 限制为单条只读 SQL；Doris、Flink、脚本管理及权限管理接口拒绝 token。
-- 外部调用先用 `GET /api/db/acl` 获取已授权数据源；再用 `POST /api/dbquery/query` 同步查询 MySQL/Oracle，或 `POST /api/db/jobs` 异步查询 Impala/MySQL/Oracle。异步任务通过 `GET /api/db/jobs/:id` 轮询、`POST /api/db/jobs/:id/cancel` 取消；所有请求带 `X-API-Token`，提交体使用 `{ "db": "数据源名", "sql": "只读 SQL" }`。
+- Token 专用主体可访问门户当前集成的 MySQL、Oracle、Doris、Impala、SparkSQL、SparkSession 与 Flink SQL 查询 API，覆盖所有当前配置的数据源；绕过用户/角色数据权限矩阵，不需要 `db-query-api` 虚拟角色规则。`GET /api/db/acl` 与 `GET /api/db/dbs` 返回 db-proxy 配置的数据源清单。`allowedDbs` 只是 `/acl` 兼容回显，不限制访问；实际查询仍需要数据源已配置、连接可用并受数据库账号与引擎自身约束。
+- MySQL/Oracle/Doris 同步查询使用 `POST /api/dbquery/query`，MySQL/Oracle/Doris/Impala 异步查询使用 `POST /api/db/jobs`；仅接受单条只读 SQL。白名单内的 `/api/db/{owners,tables,fields,ddl,schema,search/tables}` 与 `/api/db/explain` 可用于已配置数据源的元数据或执行计划查询。
+- SparkSQL 与 SparkSession 可对任意当前可用库执行单条只读 SQL；仍允许单条 `INSERT INTO` / `INSERT OVERWRITE`，但目标库必须显式限定并与请求 `db` 一致。Token 不再受 `writeDbs` 库名单限制；`CREATE`、`DROP`、`ALTER`、`USE`、多语句和非 SQL 代码仍拒绝。Spark API 支持 `schedulerPool`（Thrift 模式）；外部调用示例：`POST /api/spark/jobs`，请求体 `{ "db": "数据源名", "executionMode": "thrift", "schedulerPool": "pool1", "sql": "SELECT ..." }`，通过 `GET /api/spark/jobs/:id` 轮询。同步 `POST /api/spark/query` 也可带该字段。
+- Flink SQL Token 仅开放单条只读查询 `POST /api/flink/query`、`POST /api/flink/async`，以及该 Token 自己提交的异步任务状态/取消接口；不开放 Flink 写 SQL、PreJob、全局任务管理、连接器、DDL 生成或其他管理路由。
+- 所有异步数据库、Spark 和 Flink SQL 任务只允许提交它们的 Token 查询状态或取消。Token 不映射为 admin/dev/viewer，也不获得门户其他模块权限；db-proxy 资源护栏继续有效。其 `readOnly` 配置目前只在 Impala 查询路径显式执行，其他引擎仍以路由 SQL 策略、引擎配置和数据库账号能力为准。
 - 本地 Impala 与 Oracle 查询 skill 共用 `DB_QUERY_API_TOKEN`。Oracle skill 优先读取环境变量，否则读取 `~/.Codex/skills/impala-sql-query/config.local.json` 中的 `DB_QUERY_API_TOKEN` 与 `BIGDATA_PORTAL_URL`；该文件须为 owner-only（`0600`），不得将 token 复制到 Oracle skill、脚本、命令行参数或日志。
-- Impala 查询可按角色规则限制到表；表目录/字段/DDL/整库 Schema 元数据接口仅在该库配置整库读取时开放，避免表级规则下泄露其他表名和结构。
-- Spark token 仅允许 Spark SQL；读取按只读语句白名单执行。虚拟角色中的 Spark `writeDbs` 配置写库名单，仅允许 `INSERT INTO` / `INSERT OVERWRITE` 写入名单内库；写请求须提供 `db`，且 SQL 中目标库必须显式限定并与 `db` 一致。`CREATE`、`DROP`、`ALTER`、`USE`、多语句等拒绝。Spark API 请求支持 `schedulerPool`（Thrift 模式）；外部调用提交示例：`POST /api/spark/jobs`，请求体 `{ "db": "数据源名", "executionMode": "thrift", "schedulerPool": "pool1", "sql": "SELECT ..." }`，使用 `GET /api/spark/jobs/:id` 轮询，任务可并行运行至 `spark.maxConcurrentJobs` 上限。同步 `POST /api/spark/query` 也可带该字段。
-- API 主体不映射为 admin/dev/viewer 用户，使用权限矩阵中的虚拟角色 `db-query-api` 控制库权限；未配置该角色规则时数据库访问默认拒绝。网关仍硬限制路由和 SQL 能力；权限失败 fail-closed。异步查询通过 `POST /api/db/jobs` 或 `POST /api/spark/jobs` 提交，状态/取消只允许访问由该 API 主体提交并登记的任务；MySQL/Oracle 同步查询仍可用 `POST /api/dbquery/query`。Spark `schedulerPool` 仅选择已配置的 Thrift Fair Scheduler 会话池，且每个 job 独立建连后再执行池设置与 SQL。
-- Token 设置仅影响门户服务端 `config.local.json` / 环境变量；请求头仅使用 HTTPS。服务端日志不得记录 token 原文。
 
-配置项仅保留服务端密钥 `dbQueryApiToken`；Impala/MySQL/Oracle 的库读权限通过用户管理 → 数据权限中的 `db-query-api` 虚拟角色 `engineRules` 配置，Spark 读写权限同样在该角色下配置，Spark 写库范围使用 `writeDbs`。
-- Oracle 查询 skill 位于 `.agents/skills/oracle-query/SKILL.md`，通过 `POST /api/dbquery/query` 查询，沿用与 Impala 相同的 `X-API-Token` 全局密钥；密钥只从环境变量/安全凭据来源读取，不写入 skill。`db` 使用稳定数据源名称，Oracle 权限仍由 `db-query-api` 虚拟角色配置。
+配置项仅保留门户服务端密钥 `dbQueryApiToken`；数据库查询 API Token 的数据源访问不再由权限矩阵配置。Oracle 查询 skill 位于 `.agents/skills/oracle-query/SKILL.md`，通过 `POST /api/dbquery/query` 查询，使用稳定数据源名称；Oracle 查询保持单条只读 SQL 限制。
 
 ## 7. 已知限制
 

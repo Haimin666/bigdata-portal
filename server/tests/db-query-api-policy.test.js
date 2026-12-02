@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  DB_QUERY_API_ROLE,
   dbQueryApiRouteScope,
   isDbQueryApiReadSql,
   sparkWriteTargetDatabase,
@@ -9,23 +8,35 @@ import {
   createDbQueryApiJobRegistry
 } from '../utils/db-query-api-policy.js'
 import {
-  apiTokenAllowsDatabase,
-  apiTokenAllowsImpalaDatabase,
-  apiTokenRoleRule,
-  checkDbRuleAccess,
+  checkDbAccess,
+  checkSparkAccess,
+  checkFlinkAccess,
   checkSparkRuleAccess
 } from '../db-permissions.js'
 
-test('route policy grants relational SQL query and owned job surfaces only', () => {
+test('route policy grants query, metadata, and owned job surfaces only', () => {
+  assert.equal(dbQueryApiRouteScope('GET', '/api/db/acl'), 'database-acl')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/db/dbs'), 'database-dbs')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/db/owners'), 'database-metadata')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/db/search/tables'), 'database-metadata')
   assert.equal(dbQueryApiRouteScope('POST', '/api/db/jobs'), 'database-job-submit')
   assert.equal(dbQueryApiRouteScope('GET', '/api/db/jobs/job-1'), 'database-job')
   assert.equal(dbQueryApiRouteScope('POST', '/api/db/jobs/job-1/cancel'), 'database-job')
-  assert.equal(dbQueryApiRouteScope('GET', '/api/db/schema'), 'impala')
-  assert.equal(dbQueryApiRouteScope('POST', '/api/spark/query'), 'spark')
-  assert.equal(dbQueryApiRouteScope('GET', '/api/spark/schema/databases'), 'spark')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/db/schema'), 'database-metadata')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/spark/query'), 'spark-query')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/spark/jobs'), 'spark-query')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/spark/schema/databases'), 'spark-schema')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/spark/jobs/job-1'), 'spark-job')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/spark/jobs/job-1/cancel'), 'spark-job')
   assert.equal(dbQueryApiRouteScope('POST', '/api/dbquery/query'), 'relational-query')
-  assert.equal(dbQueryApiRouteScope('POST', '/api/db/explain'), 'impala')
-  assert.equal(dbQueryApiRouteScope('POST', '/api/flink/query'), null)
+  assert.equal(dbQueryApiRouteScope('POST', '/api/db/explain'), 'database-explain')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/flink/query'), 'flink-query')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/flink/async'), 'flink-query')
+  assert.equal(dbQueryApiRouteScope('GET', '/api/flink/async/job-1'), 'flink-job')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/flink/async/job-1/cancel'), 'flink-job')
+  assert.equal(dbQueryApiRouteScope('POST', '/api/flink/cancel'), null)
+  assert.equal(dbQueryApiRouteScope('GET', '/api/spark/status'), null)
+  assert.equal(dbQueryApiRouteScope('POST', '/api/db/jobs/job-1'), null)
   assert.equal(dbQueryApiRouteScope('PUT', '/api/db/jobs'), null)
   assert.equal(dbQueryApiRouteScope('GET', '/api/db-perms'), null)
 })
@@ -63,41 +74,16 @@ test('async job access is limited to registered engine jobs and expires', () => 
   assert.equal(registry.has('impala', 'impala-job-1'), false)
 })
 
-test('API principal database permissions allow only configured read-only engines and fail closed', () => {
-  const perms = { roleRules: [{ role: DB_QUERY_API_ROLE, engineRules: [
-    { engine: 'impala', db: 'impala_ro', read: true, write: false, tables: null },
-    { engine: 'mysql', db: 'mysql_ro', read: true, write: false, tables: null },
-    { engine: 'oracle', db: 'oracle_ro', read: true, write: false, tables: null }
-  ] }] }
-  const rule = apiTokenRoleRule(perms)
-  assert.ok(rule)
-  assert.doesNotThrow(() => checkDbRuleAccess(rule, 'impala_ro', { engine: 'impala' }))
-  assert.doesNotThrow(() => checkDbRuleAccess(rule, 'mysql_ro', { engine: 'mysql' }))
-  assert.doesNotThrow(() => checkDbRuleAccess(rule, 'oracle_ro', { engine: 'oracle' }))
-  assert.throws(() => checkDbRuleAccess(rule, 'other_db', { engine: 'impala' }), { statusCode: 403 })
-  assert.throws(() => checkDbRuleAccess(rule, 'mysql_ro', { engine: 'mysql', write: true }), { statusCode: 403 })
-  assert.throws(() => checkDbRuleAccess(rule, 'oracle_ro', { engine: 'doris' }), { statusCode: 403 })
-  assert.throws(() => checkDbRuleAccess({ engineRules: [
-    { engine: 'impala', db: 'impala_ro', read: true, write: false, tables: ['allowed_table'] }
-  ] }, 'impala_ro', { engine: 'impala', requireWholeDatabase: true }), { statusCode: 403 })
-  const missingRule = apiTokenRoleRule({ roleRules: [] })
-  assert.equal(missingRule, null)
-  assert.throws(() => checkDbRuleAccess(missingRule, 'impala_ro', { engine: 'impala' }), { statusCode: 403 })
-  assert.equal(apiTokenAllowsImpalaDatabase({ roleRules: [] }, 'impala_ro'), false)
-  assert.equal(apiTokenAllowsImpalaDatabase(perms, 'impala_ro'), true)
-  assert.equal(apiTokenAllowsImpalaDatabase(perms, 'other_db'), false)
-  assert.equal(apiTokenAllowsDatabase(perms, 'mysql', 'mysql_ro'), true)
-  assert.equal(apiTokenAllowsDatabase(perms, 'oracle', 'oracle_ro'), true)
-  assert.equal(apiTokenAllowsDatabase(perms, 'doris', 'mysql_ro'), false)
+test('API principal database permissions bypass the user and role matrix', () => {
+  const req = { dbQueryApiPrincipal: { id: 'database-query-api' }, user: { role: 'viewer' } }
+  assert.doesNotThrow(() => checkDbAccess(req, 'unlisted-doris', { engine: 'doris', write: true }))
+  assert.doesNotThrow(() => checkSparkAccess(req, true, 'unlisted_spark_db'))
+  assert.doesNotThrow(() => checkFlinkAccess(req, true))
 })
 
-test('API principal can read Spark but write only to configured database', () => {
+test('Spark writeDbs remains a login-user restriction while API principal bypasses it', () => {
   const rule = { spark: { read: true, write: true, writeDbs: ['spark_stage'] } }
-  assert.doesNotThrow(() => checkSparkRuleAccess(rule, false))
-  assert.doesNotThrow(() => checkSparkRuleAccess(rule, true, 'spark_stage', { requireWriteDbList: true }))
-  assert.throws(() => checkSparkRuleAccess(rule, true, 'other_db', { requireWriteDbList: true }), { statusCode: 403 })
-  assert.throws(() => checkSparkRuleAccess(rule, true, '', { requireWriteDbList: true }), { statusCode: 403 })
-  assert.throws(() => checkSparkRuleAccess({ spark: { read: true, write: true, writeDbs: ['*'] } }, true, 'any_db', { requireWriteDbList: true }), { statusCode: 403 })
-  assert.throws(() => checkSparkRuleAccess(null, false, '', { requireWriteDbList: true }), { statusCode: 403 })
-  assert.doesNotThrow(() => checkSparkRuleAccess({ spark: { read: true, write: true } }, true, 'legacy_db'))
+  assert.doesNotThrow(() => checkSparkRuleAccess(rule, true, 'spark_stage'))
+  assert.throws(() => checkSparkRuleAccess(rule, true, 'other_db'), { statusCode: 403 })
+  assert.doesNotThrow(() => checkSparkAccess({ dbQueryApiPrincipal: { id: 'database-query-api' } }, true, 'other_db'))
 })

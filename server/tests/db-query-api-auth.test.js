@@ -52,7 +52,6 @@ test('database API token authenticates only on explicitly allowed query routes',
   assert.equal(result.continued, true)
   assert.deepEqual(req.dbQueryApiPrincipal, {
     id: 'db-query-api',
-    role: 'db-query-api',
     routeScope: 'database-job-submit'
   })
 
@@ -61,12 +60,16 @@ test('database API token authenticates only on explicitly allowed query routes',
   assert.equal(syncReq.dbQueryApiPrincipal.routeScope, 'relational-query')
 })
 
-test('database API token is rejected on routes outside the Impala/Spark query allowlist', () => {
-  const req = makeRequest('/api/flink/query', 'POST')
-  const result = run(createAuthGate(makeAuth(), options), req)
+test('database API token is allowed on SQL query routes but rejected on global control surfaces', () => {
+  const flinkReq = makeRequest('/api/flink/query', 'POST')
+  assert.equal(run(createAuthGate(makeAuth(), options), flinkReq).continued, true)
+  assert.equal(flinkReq.dbQueryApiPrincipal.routeScope, 'flink-query')
 
-  assert.equal(result.continued, false)
-  assert.equal(result.res.statusCode, 403)
+  for (const [path, method] of [['/api/flink/cancel', 'POST'], ['/api/spark/status', 'GET'], ['/api/db/health', 'GET']]) {
+    const result = run(createAuthGate(makeAuth(), options), makeRequest(path, method))
+    assert.equal(result.continued, false)
+    assert.equal(result.res.statusCode, 403)
+  }
 })
 
 test('valid database API token cannot access database permission administration', () => {
@@ -98,7 +101,7 @@ test('ordinary cookie-authenticated users retain the existing route path', () =>
 })
 
 test('configured database API token keeps its restricted scope when portal login is disabled', () => {
-  const req = makeRequest('/api/flink/query', 'POST')
+  const req = makeRequest('/api/flink/cancel', 'POST')
   const result = run(createAuthGate({ ...makeAuth(), enabled: false }, options), req)
 
   assert.equal(result.continued, false)

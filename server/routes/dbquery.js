@@ -1,6 +1,6 @@
 // MySQL/Oracle 同步查询路由(从 index.js 拆出)。
-// 写操作密码解锁已移除:写权限由数据权限矩阵(checkDbAccess)管控,
-// 数据源 readOnly 与 db-proxy 资源护栏兜底(写审计保留)。
+// 写权限由登录用户的数据权限矩阵(checkDbAccess)管控；数据库查询 API Token 绕过矩阵并受单条只读 SQL 检查限制。
+// 数据源 readOnly 与 db-proxy 资源护栏按各引擎配置执行(写审计保留)。
 import config from '../config.js'
 import { isSparkWriteSql, extractTables } from '../utils/sql-write-detect.js'
 import { dbEngine, ensureEngineMap } from '../engine-map.js'
@@ -26,8 +26,8 @@ export function setupDbQuery(app) {
       await ensureEngineMap()
       engine = dbEngine(dbName)
     }
-    if (req.dbQueryApiPrincipal && (!['mysql', 'oracle'].includes(engine) || !isDbQueryApiReadSql(sql))) {
-      return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许配置数据源上的 MySQL、Oracle 单条只读 SQL' })
+    if (req.dbQueryApiPrincipal && (!['mysql', 'oracle', 'doris'].includes(engine) || !isDbQueryApiReadSql(sql))) {
+      return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许配置数据源上的 MySQL、Oracle、Doris 单条只读 SQL' })
     }
     // 数据权限矩阵 v2:按 引擎+库+读写+表 校验(优先于写解锁,权限优先于操作放行)
     try {

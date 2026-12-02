@@ -14,7 +14,7 @@
   "dbProxyAdminToken": "",
   "_dbProxy身份说明": "网关与 db-proxy.datasources.json 的 identitySecret 共用 HMAC 密钥；为空时回退 dbProxyToken",
   "dbProxyIdentitySecret": "",
-  "_dbQueryApi说明": "外部数据库查询 API Token(请求头 X-API-Token)。此项只认证身份；Impala/MySQL/Oracle/Spark 库权限在门户用户管理→数据权限中的 db-query-api 虚拟角色设置。Impala/MySQL/Oracle 仅允许只读查询。留空即不开启 Token。",
+  "_dbQueryApi说明": "外部数据库查询 API Token(请求头 X-API-Token)。此项只认证身份；查询范围由专用路由白名单和各引擎 SQL 形状规则限制，可访问当前配置的数据源。关系库与 Flink 仅允许单条只读 SQL，Spark 另允许目标库与请求 db 一致的单条 INSERT。留空即不开启 Token。",
   "dbQueryApiToken": "",
   "_spark说明": "Spark 引擎由 db-proxy 集成(自建网关,弃用 Livy)。写操作仍需 sparkWritePassword 在门户解锁;db-proxy 侧 datasources.json 的 spark.allowWrite 为第二道防线。",
   "sparkWritePassword": "",

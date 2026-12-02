@@ -20,8 +20,7 @@ let failure = null
 fs.readFileSync = function (path, ...args) {
   if (String(path).endsWith('/data/db-permissions.json')) {
     return JSON.stringify({ userRules: [], roleRules: [
-      { role: 'reader', spark: { read: true, write: false } },
-      { role: 'db-query-api', spark: { read: true, write: true, writeDbs: ['allowed'] } }
+      { role: 'reader', spark: { read: true, write: false } }
     ] })
   }
   return originalRead.call(this, path, ...args)
@@ -88,7 +87,7 @@ test('Session never bypasses reader write checks or token SQL/export checks', as
     const res = await invoke('POST', path, { body: { sql: 'INSERT INTO allowed.t SELECT 1', db: 'allowed', executionMode: 'session' }, user: { role: 'reader' } })
     assert.equal(res.statusCode, 403)
     assert.equal(calls.length, 0)
-    const tokenRes = await invoke('POST', path, { body: { sql: 'DROP TABLE allowed.t', db: 'allowed', executionMode: 'session' }, dbQueryApiPrincipal: { role: 'db-query-api' } })
+    const tokenRes = await invoke('POST', path, { body: { sql: 'DROP TABLE allowed.t', db: 'allowed', executionMode: 'session' }, dbQueryApiPrincipal: { id: 'db-query-api' } })
     assert.equal(tokenRes.statusCode, 403)
     assert.equal(calls.length, 0)
   }
@@ -97,8 +96,8 @@ test('Session never bypasses reader write checks or token SQL/export checks', as
 })
 
 test('authorized Session writes retain write header and token job ownership', async () => {
-  const principal = { role: 'db-query-api' }
-  const res = await invoke('POST', '/api/spark/jobs', { body: { sql: 'INSERT INTO allowed.t SELECT 1', db: 'allowed', executionMode: 'session' }, dbQueryApiPrincipal: principal })
+  const principal = { id: 'db-query-api' }
+  const res = await invoke('POST', '/api/spark/jobs', { body: { sql: 'INSERT INTO unlisted_stage.t SELECT 1', db: 'unlisted_stage', executionMode: 'session' }, dbQueryApiPrincipal: principal })
   assert.equal(res.statusCode, 200)
   assert.equal(calls[0].body.writeUnlocked, true)
   assert.equal(calls[0].body.executionMode, 'session')

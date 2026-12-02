@@ -26,7 +26,7 @@ const saving = ref(false)
 const loadFailed = ref(false)
 const datasourceLoadError = ref('')
 const tableDensity = ref<'large' | 'default' | 'small'>('small')
-const DB_QUERY_API_ROLE = 'db-query-api'
+const HIDDEN_LEGACY_ROLE = 'db-query-api'
 
 // ── 加载 ─────────────────────────────────────────────────
 async function load() {
@@ -62,13 +62,11 @@ async function loadUsersAndRoles() {
     // 角色下拉:动态取用户体系角色定义(admin 不受限,不参与规则配置)
     const defs: RolesDef = data.roles || {}
     roleOptions.value = Object.entries(defs)
-      .filter(([k]) => k !== 'admin')
+      .filter(([k]) => k !== 'admin' && k !== HIDDEN_LEGACY_ROLE)
       .map(([k, v]) => ({ key: k, title: v.title || k }))
   } catch {
-    // 用户/角色列表不可用:仍保留 API Token 虚拟角色,其他角色可手动输入
+    // 用户/角色列表不可用:角色候选项保持为空
   }
-  roleOptions.value = roleOptions.value.filter((option) => option.key !== DB_QUERY_API_ROLE)
-  roleOptions.value.push({ key: DB_QUERY_API_ROLE, title: '数据库查询 API Token' })
 }
 
 onMounted(load)
@@ -171,6 +169,7 @@ const roleRows = computed(() => {
     return { ...(rule || { role: o.key }), _configured: !!rule, _title: o.title }
   })
   for (const r of roleRules.value) {
+    if (r.role === HIDDEN_LEGACY_ROLE) continue
     if (!roleOptions.value.some((o) => o.key === r.role)) rows.push({ ...r, _configured: true, _title: r.role })
   }
   return rows
@@ -236,7 +235,7 @@ function subjectOf(rule: DbUserRule | DbRoleRule): string {
     >
       <template #filters>
         <span class="toolbar-title">数据权限矩阵</span>
-        <el-tooltip content="开启后,未配置任何规则的用户/角色将被拒绝访问数据库模块(admin 不受限);关闭则未配置者放行(仅受 db-proxy 全局白名单兜底)" placement="bottom">
+        <el-tooltip content="开启后,未配置任何规则的用户/角色将被拒绝访问数据库模块(admin 不受限);关闭则未配置者放行,可访问数据源由权限矩阵与实际配置决定(db-proxy 的 allowedDbs 仅作兼容回显)" placement="bottom">
           <span class="deny-switch">
             默认拒绝
             <el-switch :model-value="defaultDeny" size="small" @change="onToggleDefaultDeny" />

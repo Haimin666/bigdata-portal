@@ -6,6 +6,7 @@
 import config from '../config.js'
 import { checkFlinkAccess } from '../db-permissions.js'
 import { isAnySqlWrite } from '../utils/sql-write-detect.js'
+import { isDbQueryApiReadSql } from '../utils/db-query-api-policy.js'
 import { clampTimeoutMs } from '../utils/timeout.js'
 import { sendUpstreamError } from '../utils/upstream-error.js'
 import { jobOwnership } from '../utils/job-ownership.js'
@@ -25,11 +26,13 @@ function denyOrUpstream(res, e, prefix, scope) {
 
 export function setupFlink(app) {
   if (config.dbProxyUrl) {
-    // Flink 查询:先过权限矩阵(无 flink 读/写权限 → 403),再执行。
-    // 权限校验放 try 内:校验失败须以 403 JSON 响应(async handler 顶层 throw 会挂起等待方)。
+    // Flink 查询:门户登录用户先过权限矩阵；Token 仅在路由白名单内可用且限单条只读 SQL。
     app.post('/api/flink/query', async (req, res) => {
       try {
         const sql = String(req.body?.sql || '')
+        if (req.dbQueryApiPrincipal && !isDbQueryApiReadSql(sql)) {
+          return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许 Flink 单条只读 SQL' })
+        }
         const isWrite = isAnySqlWrite(sql)
         checkFlinkAccess(req, isWrite)
         const timeoutMs = clampTimeoutMs(req.body?.timeoutMs, 120000, 1000, 600000)
@@ -48,6 +51,9 @@ export function setupFlink(app) {
     app.post('/api/flink/async', async (req, res) => {
       try {
         const sql = String(req.body?.sql || '')
+        if (req.dbQueryApiPrincipal && !isDbQueryApiReadSql(sql)) {
+          return res.status(403).json({ code: 403, msg: '数据库查询 API Token 仅允许 Flink 单条只读 SQL' })
+        }
         const isWrite = isAnySqlWrite(sql)
         checkFlinkAccess(req, isWrite)
         const data = await flinkAsyncSubmit(sql, {

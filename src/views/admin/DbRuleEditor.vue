@@ -2,7 +2,7 @@
 import { reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Plus, Delete } from '@element-plus/icons-vue'
-import { listSparkDatabases, listTables } from '@/api/db'
+import { listTables } from '@/api/db'
 
 /** v2 规则对象(与 db-permissions.json 一致) */
 export interface DbRuleV2 {
@@ -41,23 +41,17 @@ const ENGINE_OPTIONS = [
   { value: 'impala', label: 'Impala' },
   { value: '*', label: '全部引擎' }
 ]
-const DB_QUERY_API_ROLE = 'db-query-api'
-
 const form = reactive<{
   engineRules: EngRuleRow[]
   sparkOn: boolean
   sparkRead: boolean
   sparkWrite: boolean
-  sparkWriteDbs: string[]
-  sparkDbOptions: string[]
   flinkOn: boolean
 }>({
   engineRules: [],
   sparkOn: false,
   sparkRead: true,
   sparkWrite: false,
-  sparkWriteDbs: [],
-  sparkDbOptions: [],
   flinkOn: false
 })
 
@@ -72,10 +66,6 @@ watch(
     }
   }
 )
-watch([selectedSubject, () => props.modelValue], ([subject, visible]) => {
-  if (visible && props.subjectKind === 'role' && subject === DB_QUERY_API_ROLE) void loadSparkDatabases()
-})
-
 function init() {
   const r = props.initial
   form.engineRules = (r?.engineRules || []).map((x) => ({
@@ -90,16 +80,7 @@ function init() {
   form.sparkOn = !!r?.spark
   form.sparkRead = r?.spark?.read ?? true
   form.sparkWrite = r?.spark?.write ?? false
-  form.sparkWriteDbs = Array.isArray(r?.spark?.writeDbs) ? [...r.spark.writeDbs] : []
   form.flinkOn = !!r?.flink
-}
-
-async function loadSparkDatabases() {
-  try {
-    form.sparkDbOptions = await listSparkDatabases()
-  } catch {
-    form.sparkDbOptions = []
-  }
 }
 
 function addEngRule() {
@@ -136,11 +117,6 @@ function save() {
     if (!er.db) return ElMessage.warning('引擎规则需选择数据库')
     if (!er.read && !er.write) return ElMessage.warning(`数据库「${er.db}」需至少勾选读或写`)
   }
-  const isApiTokenRole = props.subjectKind === 'role' && subject === DB_QUERY_API_ROLE
-  if (isApiTokenRole && form.sparkOn && form.sparkWrite &&
-      (!form.sparkWriteDbs.length || form.sparkWriteDbs.includes('*'))) {
-    return ElMessage.warning('请至少选择一个 Spark 可写库；该 Token 不支持“所有库”写入')
-  }
   emit('save', subject, {
     engineRules: form.engineRules.map((er) => ({
       engine: er.engine,
@@ -153,7 +129,7 @@ function save() {
       ? {
           read: form.sparkRead,
           write: form.sparkWrite,
-          ...(isApiTokenRole ? { writeDbs: form.sparkWriteDbs.filter((db) => db !== '*') } : {})
+          ...(Array.isArray(props.initial?.spark?.writeDbs) ? { writeDbs: [...props.initial.spark.writeDbs] } : {})
         }
       : null,
     flink: form.flinkOn ? { enabled: true } : null
@@ -229,22 +205,6 @@ function save() {
           <el-checkbox v-model="form.sparkWrite" class="rw-cb">
             允许 SQL 写操作
           </el-checkbox>
-          <div v-if="subjectKind === 'role' && selectedSubject === DB_QUERY_API_ROLE" class="spark-write-dbs">
-            <span class="rule-tip">API Token 仅允许 SQL 写入，选择可写库：</span>
-            <el-select
-              v-model="form.sparkWriteDbs"
-              size="small"
-              multiple
-              filterable
-              allow-create
-              default-first-option
-              :disabled="!form.sparkWrite"
-              style="width: 100%"
-              placeholder="选择或输入 Spark 数据库名"
-            >
-              <el-option v-for="db in form.sparkDbOptions" :key="db" :label="db" :value="db" />
-            </el-select>
-          </div>
         </template>
         <div v-else class="rule-tip">未启用:该用户不可使用 Spark 引擎(admin 不受限)。</div>
       </div>

@@ -1,6 +1,6 @@
 // 数据权限矩阵 v2:用户/角色 → 引擎级规则 + Spark/Flink 权限
 // 设计契约见 docs/modules/db-permissions.md;与既有权限体系并存:
-//   EXEC_GATES(模块级) → db-proxy allowedDbs(全局白名单) → 本矩阵(按调用者区分)。
+//   EXEC_GATES(模块级) → 本矩阵(登录用户/角色按调用者区分);db-proxy allowedDbs 仅为 /acl 兼容回显。
 //
 // 规则 v2 形状(data/db-permissions.json):
 // {
@@ -20,7 +20,6 @@
 // 可读可写;spark/flink 保持旧版可用,由管理员后续收紧)。
 import fs from 'node:fs'
 import path from 'node:path'
-import { DB_QUERY_API_ROLE } from './utils/db-query-api-policy.js'
 
 const PERMS_FILE = path.join(import.meta.dirname, '../data', 'db-permissions.json')
 
@@ -120,29 +119,6 @@ function deny(msg) {
   throw err
 }
 
-export function apiTokenRoleRule(perms) {
-  if (!perms || perms.broken) return null
-  return (Array.isArray(perms.roleRules) ? perms.roleRules : [])
-    .find((rule) => rule && String(rule.role) === DB_QUERY_API_ROLE) || null
-}
-
-export function apiTokenAllowsDatabase(perms, engine, dbName) {
-  const normalizedEngine = String(engine || '').toLowerCase()
-  if (!['impala', 'mysql', 'oracle'].includes(normalizedEngine)) return false
-  const rule = apiTokenRoleRule(perms)
-  if (!rule) return false
-  const engineRules = Array.isArray(rule.engineRules) ? rule.engineRules : []
-  const matched = engineRules.find((entry) =>
-    entry && (entry.engine === '*' || String(entry.engine || '').toLowerCase() === normalizedEngine) &&
-      (entry.db === '*' || String(entry.db) === String(dbName))
-  )
-  return matched?.read === true
-}
-
-export function apiTokenAllowsImpalaDatabase(perms, dbName) {
-  return apiTokenAllowsDatabase(perms, 'impala', dbName)
-}
-
 export function checkDbRuleAccess(rule, dbName, opts = {}) {
   const { engine = null, write = false, tables = null, requireWholeDatabase = false, subject = 'API Token' } = opts
   if (!rule) deny(`未配置 ${subject} 的数据库权限`)
@@ -171,7 +147,7 @@ export function checkDbRuleAccess(rule, dbName, opts = {}) {
   }
 }
 
-export function checkSparkRuleAccess(rule, write = false, database = '', { requireWriteDbList = false, subject = '用户' } = {}) {
+export function checkSparkRuleAccess(rule, write = false, database = '', { subject = '用户' } = {}) {
   const spark = rule?.spark
   if (!spark || typeof spark !== 'object') deny(`${subject}未授权使用 Spark`)
   if (write && spark.write !== true) deny('Spark 未授予写权限')
@@ -179,13 +155,8 @@ export function checkSparkRuleAccess(rule, write = false, database = '', { requi
   if (!write) return
 
   const writeDbs = spark.writeDbs
-  if (requireWriteDbList && !Array.isArray(writeDbs)) deny('API Token 未配置 Spark 可写数据库')
   if (Array.isArray(writeDbs)) {
-    const allowed = writeDbs.some((name) => {
-      const normalized = String(name).trim().toLowerCase()
-      if (requireWriteDbList && normalized === '*') return false
-      return normalized === '*' || normalized === String(database || '').trim().toLowerCase()
-    })
+    const allowed = writeDbs.some((name) => String(name).trim().toLowerCase() === '*' || String(name).trim().toLowerCase() === String(database || '').trim().toLowerCase())
     if (!allowed) deny(`Spark 库 '${database || '(未指定)'}' 未授予写权限`)
   }
 }
@@ -206,14 +177,7 @@ function checkBroken(perms) {
 export function checkDbAccess(req, dbName, opts = {}) {
   const { engine = '', write = false, tables = null } = opts
   if (typeof dbName !== 'string' || dbName.trim() === '') return
-  if (req?.dbQueryApiPrincipal) {
-    if (!['impala', 'mysql', 'oracle'].includes(String(engine).toLowerCase()) || write) {
-      deny('数据库查询 API Token 仅允许 Impala、MySQL、Oracle 只读访问')
-    }
-    const perms = loadPerms()
-    checkBroken(perms)
-    return checkDbRuleAccess(apiTokenRoleRule(perms), dbName, { ...opts, subject: '数据库查询 API Token' })
-  }
+  if (req?.dbQueryApiPrincipal) return
   if (isAdmin(req)) return
   const perms = loadPerms()
   checkBroken(perms)
@@ -230,14 +194,7 @@ export function checkDbAccess(req, dbName, opts = {}) {
 
 /** Spark 访问校验:规则命中时需 spark.{read|write};admin 放行;无规则按 defaultDeny 决定 */
 export function checkSparkAccess(req, write = false, database = '') {
-  if (req?.dbQueryApiPrincipal) {
-    const perms = loadPerms()
-    checkBroken(perms)
-    return checkSparkRuleAccess(apiTokenRoleRule(perms), write, database, {
-      requireWriteDbList: true,
-      subject: '数据库查询 API Token'
-    })
-  }
+  if (req?.dbQueryApiPrincipal) return
   if (isAdmin(req)) return
   const perms = loadPerms()
   checkBroken(perms)
@@ -255,6 +212,7 @@ export function checkSparkAccess(req, write = false, database = '') {
 /** Flink 使用校验:规则命中时需 flink.enabled === true;admin 放行;无规则按 defaultDeny 决定。
  * 写权限:flink.write === false 时拒绝写(旧规则只有 enabled,缺省视为读写均开放,保持兼容)。 */
 export function checkFlinkAccess(req, write = false) {
+  if (req?.dbQueryApiPrincipal) return
   if (isAdmin(req)) return
   const perms = loadPerms()
   checkBroken(perms)

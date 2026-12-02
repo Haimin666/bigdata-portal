@@ -2,7 +2,7 @@
 // 由前端路由守卫拦截);未初始化(无任何用户)时,除初始化接口外一律 503,避免门户裸奔。
 // 由 index.js 在 setupAuth 之后挂载:app.use(createAuthGate(auth))
 import { timingSafeEqual } from 'node:crypto'
-import { DB_QUERY_API_ROLE, dbQueryApiRouteScope } from '../utils/db-query-api-policy.js'
+import { dbQueryApiRouteScope } from '../utils/db-query-api-policy.js'
 
 const PROTECTED_PREFIXES = [
   '/api/db', '/api/dbquery', '/api/spark', '/api/flink', '/api/users',
@@ -48,7 +48,6 @@ export function createAuthGate(auth, options = {}) {
       if (!scope) return res.status(403).json({ code: 403, msg: '该接口不允许使用数据库查询 API Token' })
       req.dbQueryApiPrincipal = {
         id: 'db-query-api',
-        role: DB_QUERY_API_ROLE,
         routeScope: scope
       }
       req.apiTokenAuthenticated = true
