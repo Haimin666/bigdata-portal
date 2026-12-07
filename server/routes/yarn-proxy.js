@@ -144,6 +144,15 @@ export function setupYarnProxy(app) {
       else res.end()
     })
   })
+  app.use('/history', (req, res) => {
+    // The History UI builds application links as /history/{appId}/{attemptId}/...;
+    // forward that root path before the portal SPA fallback can serve its own index.
+    req.url = req.originalUrl
+    sparkHistoryProxy.web(req, res, {}, (err) => {
+      if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History page proxy failed: ${err.message}`)
+      else res.end()
+    })
+  })
   app.use('/api/v1', (req, res) => {
     // Express mount strips /api/v1; restore it for the fixed Spark History upstream.
     req.url = normalizeSparkHistoryApplicationsLimit(`/api/v1${req.url}`)
