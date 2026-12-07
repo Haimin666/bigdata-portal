@@ -33,6 +33,11 @@ function pathMatches(pathname, prefix) {
   return pathname === prefix || pathname.startsWith(`${prefix}/`)
 }
 
+function isPublicHistoryServerScript(req, pathname) {
+  // The Spark History page requests this fixed asset at the portal root.
+  return pathname === '/static/historypage.js' && ['GET', 'HEAD'].includes(req.method)
+}
+
 function tokenMatches(received, expected) {
   if (typeof received !== 'string' || typeof expected !== 'string' || !expected) return false
   const actualBytes = Buffer.from(received)
@@ -42,6 +47,8 @@ function tokenMatches(received, expected) {
 
 export function createAuthGate(auth, options = {}) {
   return (req, res, next) => {
+    const p = req.path.toLowerCase()
+    if (isPublicHistoryServerScript(req, p)) return next()
     const suppliedToken = req.headers['x-api-token']
     if (options.dbQueryApiToken && tokenMatches(suppliedToken, options.dbQueryApiToken)) {
       const scope = dbQueryApiRouteScope(req.method, req.path)
@@ -55,7 +62,6 @@ export function createAuthGate(auth, options = {}) {
     }
     if (!auth.enabled) return next()
     // Express 4 路由默认大小写不敏感,保护前缀必须统一用小写匹配,否则 /API/... 变体绕过门禁
-    const p = req.path.toLowerCase()
     if (!PROTECTED_PREFIXES.some((pre) => pathMatches(p, pre))) return next()
     if (pathMatches(p, '/api/sync') && options.syncApiToken && req.headers['x-api-token'] === options.syncApiToken) {
       req.apiTokenAuthenticated = true
@@ -79,6 +85,7 @@ export function createModuleGate(auth) {
     if (!auth.enabled) return next()
     if (req.apiTokenAuthenticated) return next()
     const p = req.path.toLowerCase()
+    if (isPublicHistoryServerScript(req, p)) return next()
     const entry = MODULE_PREFIXES.find((item) => item.prefixes.some((pre) => pathMatches(p, pre)))
     if (!entry) return next()
     const user = req.user || auth.currentUser(req)

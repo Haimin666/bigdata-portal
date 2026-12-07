@@ -53,8 +53,12 @@ function rewriteSparkHistoryHtml(html, upstreamPath) {
     html = html.replace(/<head([^>]*)>/i, (match) => `${match}<base href="${base}">`)
   }
   html = html.replace(
-    /(\b(?:href|src|action)\s*=\s*)(["'])([^"']*)\2/gi,
-    (match, attr, quote, value) => `${attr}${quote}${rewriteSparkHistoryUrl(value)}${quote}`
+    /(\b(?:href|src|action)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi,
+    (match, attr, doubleQuoted, singleQuoted, unquoted) => {
+      const quote = doubleQuoted !== undefined ? '"' : singleQuoted !== undefined ? "'" : ''
+      const value = doubleQuoted ?? singleQuoted ?? unquoted
+      return `${attr}${quote}${rewriteSparkHistoryUrl(value)}${quote}`
+    }
   )
   // HTML 内联代码或配置对象中的完整上游链接也改走门户前缀。
   html = html.replaceAll(SPARK_HISTORY_ORIGIN, SPARK_HISTORY_PREFIX)
@@ -111,6 +115,22 @@ export function setupYarnProxy(app) {
       delete proxyRes.headers['transfer-encoding']
       res.writeHead(proxyRes.statusCode, proxyRes.headers)
       res.end(html)
+    })
+  })
+  app.use('/static/historypage.js', (req, res) => {
+    // This Spark History UI script uses a root-absolute URL, so forward this one file directly.
+    req.url = req.originalUrl
+    sparkHistoryProxy.web(req, res, {}, (err) => {
+      if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History script proxy failed: ${err.message}`)
+      else res.end()
+    })
+  })
+  app.use('/api/v1', (req, res) => {
+    // Express mount strips /api/v1; restore it for the fixed Spark History upstream.
+    req.url = `/api/v1${req.url}`
+    sparkHistoryProxy.web(req, res, {}, (err) => {
+      if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History API proxy failed: ${err.message}`)
+      else res.end()
     })
   })
   app.use('/sparkhistory', (req, res) => {
