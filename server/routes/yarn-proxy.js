@@ -2,7 +2,10 @@
 // 1. /hadoopapi:按 X-Resource-Manager 请求头动态转发(白名单防 SSRF)
 // 2. /yarniframe:RM 页面 HTML 重写(注入 <base> + 绝对链接改走代理前缀)
 // 3. /api/iframe-proxy:白名单主机(如 NM 日志页)动态转发 + HTML/302 重写
+// 4. /sparkhistory:固定 History Server 直代理(HTML 路径重写 + 资源流式转发)
 import httpProxy from 'http-proxy'
+import { Agent } from 'node:http'
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
 import { createProxyMiddleware } from 'http-proxy-middleware'
 import config from '../config.js'
 import { rewriteCookie, rewriteLocation, escapeRegExp, dirOf } from '../utils/proxy-utils.js'
@@ -13,7 +16,110 @@ function isYarnProxyAllowed(host) {
   )
 }
 
+const SPARK_HISTORY_ORIGIN = 'http://hadoop-task-2.bigdata.shiqiao.com:18081'
+const SPARK_HISTORY_PREFIX = '/sparkhistory'
+
+function rewriteSparkHistoryUrl(value) {
+  if (!value || value.startsWith('#') || value.startsWith('?')) return value
+  const isAbsoluteOrRoot = /^[a-z][a-z0-9+.-]*:/i.test(value) || value.startsWith('//') || value.startsWith('/')
+  if (!isAbsoluteOrRoot) return value
+  try {
+    const url = new URL(value.startsWith('//') ? `http:${value}` : value, SPARK_HISTORY_ORIGIN)
+    if (url.origin !== SPARK_HISTORY_ORIGIN) return value
+    if (url.pathname === SPARK_HISTORY_PREFIX || url.pathname.startsWith(`${SPARK_HISTORY_PREFIX}/`)) return value
+    return `${SPARK_HISTORY_PREFIX}${url.pathname}${url.search}${url.hash}`
+  } catch {
+    return value
+  }
+}
+
+function decodeSparkHistoryHtml(body, encoding) {
+  switch (String(encoding || '').toLowerCase()) {
+    case 'gzip': return gunzipSync(body)
+    case 'deflate': return inflateSync(body)
+    case 'br': return brotliDecompressSync(body)
+    case '':
+    case 'identity': return body
+    default: throw new Error(`unsupported content encoding: ${encoding}`)
+  }
+}
+
+function rewriteSparkHistoryHtml(html, upstreamPath) {
+  const pageUrl = new URL(upstreamPath || '/', SPARK_HISTORY_ORIGIN)
+  const base = `${SPARK_HISTORY_PREFIX}${dirOf(pageUrl.pathname)}`
+  if (/<base\s/i.test(html)) {
+    html = html.replace(/<base\b[^>]*>/i, `<base href="${base}">`)
+  } else {
+    html = html.replace(/<head([^>]*)>/i, (match) => `${match}<base href="${base}">`)
+  }
+  html = html.replace(
+    /(\b(?:href|src|action)\s*=\s*)(["'])([^"']*)\2/gi,
+    (match, attr, quote, value) => `${attr}${quote}${rewriteSparkHistoryUrl(value)}${quote}`
+  )
+  // HTML 内联代码或配置对象中的完整上游链接也改走门户前缀。
+  html = html.replaceAll(SPARK_HISTORY_ORIGIN, SPARK_HISTORY_PREFIX)
+  html = html.replaceAll(`//${new URL(SPARK_HISTORY_ORIGIN).host}`, SPARK_HISTORY_PREFIX)
+  return html
+}
+
 export function setupYarnProxy(app) {
+  // ── Spark History Server 固定直代理(免登录/免模块权限)───────────
+  // 固定目标，不接受客户端指定主机；HTML 页重写路径，静态资源直接流式转发。
+  const sparkHistoryProxy = httpProxy.createProxyServer({
+    target: SPARK_HISTORY_ORIGIN,
+    agent: new Agent({ keepAlive: true, maxSockets: 64 }),
+    changeOrigin: true,
+    secure: false,
+    selfHandleResponse: true
+  })
+  sparkHistoryProxy.on('proxyRes', (proxyRes, req, res) => {
+    const cookies = proxyRes.headers['set-cookie']
+    if (cookies) {
+      proxyRes.headers['set-cookie'] = cookies.map((cookie) => cookie
+        .replace(/;\s*Domain=[^;]*/ig, '')
+        .replace(/;\s*Path=(\/[^;]*)/i, `; Path=${SPARK_HISTORY_PREFIX}$1`))
+    }
+    const location = proxyRes.headers.location
+    if (location) {
+      const rewritten = rewriteSparkHistoryUrl(location)
+      if (rewritten !== location) proxyRes.headers.location = rewritten
+    }
+
+    const type = proxyRes.headers['content-type'] || ''
+    if (!type.includes('text/html')) {
+      res.writeHead(proxyRes.statusCode, proxyRes.headers)
+      proxyRes.pipe(res)
+      return
+    }
+
+    const chunks = []
+    proxyRes.on('data', (chunk) => chunks.push(chunk))
+    proxyRes.on('end', () => {
+      const body = Buffer.concat(chunks)
+      let html
+      try {
+        html = decodeSparkHistoryHtml(body, proxyRes.headers['content-encoding']).toString('utf8')
+      } catch {
+        // 不识别的压缩格式保留原始响应，避免破坏页面内容。
+        res.writeHead(proxyRes.statusCode, proxyRes.headers)
+        res.end(body)
+        return
+      }
+      html = rewriteSparkHistoryHtml(html, req.url)
+      delete proxyRes.headers['content-length']
+      delete proxyRes.headers['content-encoding']
+      delete proxyRes.headers['transfer-encoding']
+      res.writeHead(proxyRes.statusCode, proxyRes.headers)
+      res.end(html)
+    })
+  })
+  app.use('/sparkhistory', (req, res) => {
+    sparkHistoryProxy.web(req, res, {}, (err) => {
+      if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History Server proxy failed: ${err.message}`)
+      else res.end()
+    })
+  })
+
   // ── YARN:动态代理(按 X-Resource-Manager 请求头) ───────────────
   // 安全:目标必须命中配置的 RM 白名单,防止被当作任意内网代理(SSRF)。
   const hadoopProxy = createProxyMiddleware({
