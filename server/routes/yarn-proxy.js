@@ -33,6 +33,17 @@ function rewriteSparkHistoryUrl(value) {
   }
 }
 
+function normalizeSparkHistoryApplicationsLimit(requestUrl) {
+  try {
+    const url = new URL(requestUrl, SPARK_HISTORY_ORIGIN)
+    if (url.pathname !== '/api/v1/applications' || url.searchParams.get('limit') !== '-1') return requestUrl
+    url.searchParams.set('limit', '2147483647')
+    return `${url.pathname}${url.search}`
+  } catch {
+    return requestUrl
+  }
+}
+
 function decodeSparkHistoryHtml(body, encoding) {
   switch (String(encoding || '').toLowerCase()) {
     case 'gzip': return gunzipSync(body)
@@ -135,13 +146,14 @@ export function setupYarnProxy(app) {
   })
   app.use('/api/v1', (req, res) => {
     // Express mount strips /api/v1; restore it for the fixed Spark History upstream.
-    req.url = `/api/v1${req.url}`
+    req.url = normalizeSparkHistoryApplicationsLimit(`/api/v1${req.url}`)
     sparkHistoryProxy.web(req, res, {}, (err) => {
       if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History API proxy failed: ${err.message}`)
       else res.end()
     })
   })
   app.use('/sparkhistory', (req, res) => {
+    req.url = normalizeSparkHistoryApplicationsLimit(req.url)
     sparkHistoryProxy.web(req, res, {}, (err) => {
       if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History Server proxy failed: ${err.message}`)
       else res.end()
