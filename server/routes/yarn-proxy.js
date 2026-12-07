@@ -117,6 +117,14 @@ export function setupYarnProxy(app) {
       res.end(html)
     })
   })
+  app.get('/static/historypage-template.html', (req, res) => {
+    // The History UI fetches its table template from a root-absolute URL.
+    req.url = req.originalUrl
+    sparkHistoryProxy.web(req, res, {}, (err) => {
+      if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History template proxy failed: ${err.message}`)
+      else res.end()
+    })
+  })
   app.use('/static/historypage.js', (req, res) => {
     // This Spark History UI script uses a root-absolute URL, so forward this one file directly.
     req.url = req.originalUrl

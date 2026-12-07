@@ -33,9 +33,10 @@ function pathMatches(pathname, prefix) {
   return pathname === prefix || pathname.startsWith(`${prefix}/`)
 }
 
-function isPublicHistoryServerScript(req, pathname) {
-  // The Spark History page requests this fixed asset at the portal root.
-  return pathname === '/static/historypage.js' && ['GET', 'HEAD'].includes(req.method)
+function isPublicHistoryServerAsset(req, pathname) {
+  // The Spark History UI requests fixed assets from the portal root.
+  const historyAssets = new Set(['/static/historypage.js', '/static/historypage-template.html'])
+  return historyAssets.has(pathname) && ['GET', 'HEAD'].includes(req.method)
 }
 
 function tokenMatches(received, expected) {
@@ -48,7 +49,7 @@ function tokenMatches(received, expected) {
 export function createAuthGate(auth, options = {}) {
   return (req, res, next) => {
     const p = req.path.toLowerCase()
-    if (isPublicHistoryServerScript(req, p)) return next()
+    if (isPublicHistoryServerAsset(req, p)) return next()
     const suppliedToken = req.headers['x-api-token']
     if (options.dbQueryApiToken && tokenMatches(suppliedToken, options.dbQueryApiToken)) {
       const scope = dbQueryApiRouteScope(req.method, req.path)
@@ -85,7 +86,7 @@ export function createModuleGate(auth) {
     if (!auth.enabled) return next()
     if (req.apiTokenAuthenticated) return next()
     const p = req.path.toLowerCase()
-    if (isPublicHistoryServerScript(req, p)) return next()
+    if (isPublicHistoryServerAsset(req, p)) return next()
     const entry = MODULE_PREFIXES.find((item) => item.prefixes.some((pre) => pathMatches(p, pre)))
     if (!entry) return next()
     const user = req.user || auth.currentUser(req)

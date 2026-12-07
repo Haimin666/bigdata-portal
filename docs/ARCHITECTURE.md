@@ -104,7 +104,7 @@ src/
 
 - **子应用 iframe 代理**:`/apps/*`(DS Web)、`/apps/jupyter`、`/dolphinscheduler`、`/apps/streamx` 等 —— HTML 内绝对路径重写 + cookie 域名重写,保证 iframe 内链路完整
 - **YARN 页面代理**:`/yarniframe`(同构代理 → RM,`/cluster/app/{appId}` 与 `/proxy/{appId}/` 均支持,URL 重写)、`/api/iframe-proxy?url=`(动态,host 白名单 `yarnProxyAllowHosts`)
-- **Spark History Server 直代理**:`/sparkhistory/*` 固定转发到 `http://hadoop-task-2.bigdata.shiqiao.com:18081/*`;History UI 的 `/api/v1/*` 与 `/static/historypage.js` 也固定直转发到该上游;其他 HTML 根路径资源重写到 `/sparkhistory/*`,静态资源流式转发;History 路由不经过登录或模块权限门禁,不接受客户端指定上游
+- **Spark History Server 直代理**:`/sparkhistory/*` 固定转发到 `http://hadoop-task-2.bigdata.shiqiao.com:18081/*`;History UI 的 `/api/v1/*`、`/static/historypage.js` 与 `/static/historypage-template.html` 也固定直转发到该上游;其他 HTML 根路径资源重写到 `/sparkhistory/*`,静态资源流式转发;History 路由不经过登录或模块权限门禁,不接受客户端指定上游
 - 白名单默认 `.bigdata.shiqiao.com` 全域名
 
 ### 3.3 认证与写操作防线
