@@ -44,6 +44,18 @@ function normalizeSparkHistoryApplicationsLimit(requestUrl) {
   }
 }
 
+function sparkDoctorReportUrl(requestUrl) {
+  try {
+    const url = new URL(requestUrl, SPARK_HISTORY_ORIGIN)
+    const match = url.pathname.match(/^\/history\/(application_[^/]+)(?:\/(\d+))?\/sparkdoctor\/files\/?$/)
+    if (!match) return null
+    const [, appId, attemptId] = match
+    return `${SPARK_HISTORY_PREFIX}/history/${appId}${attemptId ? `/${attemptId}` : ''}/sparkdoctor/report/${url.search}`
+  } catch {
+    return null
+  }
+}
+
 function decodeSparkHistoryHtml(body, encoding) {
   switch (String(encoding || '').toLowerCase()) {
     case 'gzip': return gunzipSync(body)
@@ -147,6 +159,8 @@ export function setupYarnProxy(app) {
   app.use('/history', (req, res) => {
     // The History UI builds application links as /history/{appId}/{attemptId}/...;
     // forward that root path before the portal SPA fallback can serve its own index.
+    const reportUrl = sparkDoctorReportUrl(req.originalUrl)
+    if (reportUrl && ['GET', 'HEAD'].includes(req.method)) return res.redirect(302, reportUrl)
     req.url = req.originalUrl
     sparkHistoryProxy.web(req, res, {}, (err) => {
       if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History page proxy failed: ${err.message}`)
@@ -162,6 +176,8 @@ export function setupYarnProxy(app) {
     })
   })
   app.use('/sparkhistory', (req, res) => {
+    const reportUrl = sparkDoctorReportUrl(req.url)
+    if (reportUrl && ['GET', 'HEAD'].includes(req.method)) return res.redirect(302, reportUrl)
     req.url = normalizeSparkHistoryApplicationsLimit(req.url)
     sparkHistoryProxy.web(req, res, {}, (err) => {
       if (!res.headersSent) res.status(502).type('text/plain').send(`Spark History Server proxy failed: ${err.message}`)

@@ -28,6 +28,7 @@ YarnView → store.fetchApps(GET /api/yarn/apps, 带 X-Resource-Manager)
 
 ## 4. 核心机制
 
+- **SparkDoctor 报告目录入口**:History Server 中 `/history/{appId}/sparkdoctor/files/` 目录根路径重定向到对应的 `/history/{appId}/sparkdoctor/report/` 完整报告页，解决目录没有索引文件时的 404；具体文件仍由 History Server 直接提供。
 - **iframe 同构代理**:`/yarniframe/*` → RM 原样转发,页面内绝对根路径链接重写为 `/yarniframe/xxx`,子页面与静态资源可跟随;资源管理器/追踪UI 共用 `UrlFrameDialog`
 - **Spark History Server 直代理**:`/sparkhistory/*` 固定指向 `http://hadoop-task-2.bigdata.shiqiao.com:18081/*`;例如门户 `/sparkhistory/history/application_.../1/sparkdoctor/` 对应上游 `/history/application_.../1/sparkdoctor/`。History UI 脚本会生成根路径 `/history/{appId}/...` 应用链接，门户也将 `/history/*` 原样固定转发到该上游，避免请求落入 SPA fallback 并显示门户首页。History UI 的 `/api/v1/*`、`/static/historypage.js` 与 `/static/historypage-template.html` 也固定直转发到该上游;`/api/v1/applications` 的 `limit=-1` 改为 `2147483647`，因为 History Server 对负 limit 返回空数组；其余 HTML 根路径资源改写至 `/sparkhistory/*`，资源响应流式透传。History 路由不经过登录或模块权限门禁,上游地址不可由请求参数覆盖,不做前端入口.
 - **刷新生命周期**:入口接收 `active`(默认 true)，模块切出或浏览器页面隐藏时暂停自动刷新；恢复可见后刷新一次。定时刷新在上一轮指标/队列/列表请求完成后再计时，避免慢请求重叠。关闭模块清理定时器、监听与在途应用列表请求。

@@ -102,6 +102,7 @@ src/
 
 ### 3.2 代理体系
 
+- **SparkDoctor 报告目录入口**:History Server 中 `/history/{appId}/sparkdoctor/files/` 目录根路径重定向到对应的 `/history/{appId}/sparkdoctor/report/` 完整报告页；具体文件仍由 History Server 直接提供。
 - **子应用 iframe 代理**:`/apps/*`(DS Web)、`/apps/jupyter`、`/dolphinscheduler`、`/apps/streamx` 等 —— HTML 内绝对路径重写 + cookie 域名重写,保证 iframe 内链路完整
 - **YARN 页面代理**:`/yarniframe`(同构代理 → RM,`/cluster/app/{appId}` 与 `/proxy/{appId}/` 均支持,URL 重写)、`/api/iframe-proxy?url=`(动态,host 白名单 `yarnProxyAllowHosts`)
 - **Spark History Server 直代理**:`/sparkhistory/*` 固定转发到 `http://hadoop-task-2.bigdata.shiqiao.com:18081/*`;History UI 的脚本会生成根路径 `/history/{appId}/...` 应用链接，因此门户也将 `/history/*` 固定直转发到同一上游，避免命中 SPA fallback 回到门户首页。History UI 的 `/api/v1/*`、`/static/historypage.js` 与 `/static/historypage-template.html` 也固定直转发到该上游;`/api/v1/applications` 的 `limit=-1` 改为 `2147483647`(上游对负值返回空数组);其余 HTML 根路径资源重写到 `/sparkhistory/*`,静态资源流式转发;History 路由不经过登录或模块权限门禁,不接受客户端指定上游
